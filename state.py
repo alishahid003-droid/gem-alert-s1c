@@ -404,14 +404,23 @@ def _local_save_all(data: dict):
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(40):          # Windows: os.replace fails while another process has the file open
+        # 29 Nov 2026 (Claude, found live): a real poll-fast crash on Ali's PC showed this
+        # PermissionError surviving the full original window (40 x 50ms = 2s) -- something
+        # (AV scan / OneDrive sync) held the file locked longer than 2s straight, and nothing
+        # above this in scheduler.py's _safe() catches a bare PermissionError, so it killed the
+        # whole poll-fast process (exit=1) instead of just skipping one write. Widened to a much
+        # more patient window (up to ~12s total, backing off) since this is a transient external
+        # lock, not data corruption -- still raises if genuinely stuck past that.
+        _delay = 0.05
+        for attempt in range(60):
             try:
                 os.replace(tmp, LOCAL_STATE_FILE)
                 break
             except PermissionError:
-                if attempt == 39:
+                if attempt == 59:
                     raise
-                time.sleep(0.05)
+                time.sleep(_delay)
+                _delay = min(_delay * 1.15, 0.5)
     except Exception:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
