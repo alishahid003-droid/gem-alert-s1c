@@ -464,6 +464,31 @@ _BUY_FN = {
 }
 
 
+def _confirm_entry_mcap(chain: str, token: str, scan_mcap: Optional[float]) -> tuple:
+    """29 Nov 2026 (Ali: "why are losses blowing through the 0.70x hard stop, investigate
+    properly" -- shared root cause traced in shadow_compound_sim_v3.py's own
+    _confirm_entry_price, same fix mirrored here for the real system). entry_mcap reaching
+    this function was the scanner/layer0 scoring's SCAN-TIME mcap, never re-verified against
+    a live price source at the actual moment of opening -- by the time the position's first
+    real price read came in during normal management, the scan-time mcap could already be
+    stale/wrong, showing as an instant 40-80% blow-through of the hard stop that was really
+    just the first accurate read. One fresh DexScreener snapshot immediately before the real
+    buy fires, same primary source the rest of the system already uses for live management
+    (layers/layer0_scoring.fetch_dexscreener_snapshot) -- no new API surface. Falls back to
+    the scan-time mcap unchanged if the fresh fetch fails or returns nothing usable, so a
+    transient DexScreener miss never blocks a real trade."""
+    try:
+        from layers.layer0_scoring import fetch_dexscreener_snapshot
+        snap = fetch_dexscreener_snapshot(chain, token)
+        if snap and snap.get("mcap_usd"):
+            fresh = float(snap["mcap_usd"])
+            if fresh > 0:
+                return fresh, True
+    except Exception:
+        pass
+    return scan_mcap, False
+
+
 def open_scalp(chain: str, token: str, position_usd: float, entry_mcap: Optional[float], reason: str,
                profile: Optional[str] = None) -> dict:
     """Executes the real buy via swap_executor (inert until
@@ -476,6 +501,9 @@ def open_scalp(chain: str, token: str, position_usd: float, entry_mcap: Optional
     buy_fn = _BUY_FN.get(chain)
     if buy_fn is None:
         return {"ok": False, "reason": f"no buy path for chain '{chain}'"}
+
+    scan_mcap = entry_mcap
+    entry_mcap, entry_confirmed_fresh = _confirm_entry_mcap(chain, token, scan_mcap)
 
     result = buy_fn(token, position_usd)
 
@@ -491,6 +519,7 @@ def open_scalp(chain: str, token: str, position_usd: float, entry_mcap: Optional
         "position_usd": position_usd, "amount_tokens": result.filled_amount_tokens or 0.0,
         "opened_ts": time.time(), "peak_multiple": 1.0, "partial_tp_done": False,
         "reason": reason, "profile": profile,
+        "entry_confirmed_fresh": entry_confirmed_fresh, "entry_scan_mcap": scan_mcap,
     }
     pool["balance_usd"] = round(pool.get("balance_usd", 0.0) - position_usd, 2)
     _save_pool(pool)

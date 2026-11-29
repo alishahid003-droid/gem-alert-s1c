@@ -296,6 +296,12 @@ def _load_open_positions():
             "cost_pct": r.get("cost_pct", 0.0), "liquidity_usd": None, "unpriced_cycles": 0,
             "events": [], "strategy": "early", "tp_done": False, "exit_profile": "compound",
             "guard": "n/a", "live": False, "restored_after_restart": True,
+            # 29 Nov 2026: restored positions already had their entry_mcap logged (and possibly
+            # already confirmed fresh) at original open time -- nothing left to re-confirm, and
+            # these two fields just need to exist so later reads of a restored position don't
+            # KeyError on fields only _make_pos's fresh path sets.
+            "entry_confirmed_fresh": r.get("entry_confirmed_fresh", False),
+            "entry_scan_mcap": r.get("entry_scan_mcap", entry_mcap),
             # 27 Nov 2026: a restored position already had a real entry_mcap logged at open
             # time, so treat it as already-priced (gets the longer, more forgiving leash) --
             # it is categorically different from a brand-new position that has never once
@@ -340,9 +346,37 @@ def _new_candidates(since_ts, already_open_or_closed):
     return out
 
 
+def _confirm_entry_price(chain, addr, scan_mcap):
+    """29 Nov 2026 (Ali: "why are losses blowing through the 0.70x hard stop, investigate
+    properly") -- real trace data showed 19 of 21 big stop_loss losses had entry_mcap ==
+    peak_mcap (price never moved up even once) and exactly ONE price point total before the
+    stop fired. Root cause: entry_mcap was taken straight from the candidate scan's own
+    scan-time mcap (cand["mcap"], captured by the scanner/layer0 scoring, not re-verified),
+    while a confirm-style check already existed on the CLOSE side (_confirm_close_price)
+    but nothing equivalent ran at OPEN time. By the time the position's first real price
+    read came in via the normal _fetch_mcaps (DexScreener-primary) polling loop, the scan-time
+    mcap was already stale/wrong -- looking like an instant 40-80% crash when it was really
+    just the first ACCURATE read. This re-fetches one fresh DexScreener mcap at the exact
+    moment of opening, using the same primary source _fetch_mcaps already uses for ongoing
+    management -- no new API surface, same budget. Falls back to the scanner's scan-time
+    mcap unchanged if the fresh fetch fails or returns nothing usable (never blocks an open
+    on missing data, matching _confirm_close_price's own never-block convention)."""
+    try:
+        from layers.layer0_scoring import fetch_dexscreener_snapshot
+        snap = fetch_dexscreener_snapshot(chain, addr)
+        if snap and snap.get("mcap_usd"):
+            fresh = float(snap["mcap_usd"])
+            if fresh > 0:
+                return fresh, True
+    except Exception:
+        pass
+    return scan_mcap, False
+
+
 def _make_pos(cand, now, stake_usd):
     from executor.paper_ledger import _cost_pct
-    entry_mcap = float(cand["mcap"])
+    scan_mcap = float(cand["mcap"])
+    entry_mcap, confirmed = _confirm_entry_price(cand["chain"], cand["addr"], scan_mcap)
     liq = cand.get("liq")
     return {
         "id": f"shadow:{cand['chain']}:{cand['addr']}:{int(now)}",
@@ -354,6 +388,7 @@ def _make_pos(cand, now, stake_usd):
         "cost_pct": _cost_pct(cand["chain"], stake_usd, liq),
         "liquidity_usd": liq, "unpriced_cycles": 0, "events": [], "strategy": "early",
         "tp_done": False, "exit_profile": "compound", "guard": "n/a", "live": False,
+        "entry_confirmed_fresh": confirmed, "entry_scan_mcap": scan_mcap,
         # ADDED 27 Nov 2026 (Ali: "did we not already fix this in the real system, why is
         # the shadow sim doing it differently"): mirrors executor/paper_ledger.py's own
         # never-priced-since-entry tracking. A coin that has NEVER returned a single real
@@ -541,9 +576,13 @@ def main():
                 _append_shadow({"event": "open", "ts": now, "chain": cand["chain"], "addr": cand["addr"],
                                  "entry_mcap": pos["entry_mcap"], "stake_usd": stake,
                                  "cost_pct": pos["cost_pct"], "equity_after_open": eq_pool.equity,
-                                 "committed_after_open": eq_pool.committed_usd})
+                                 "committed_after_open": eq_pool.committed_usd,
+                                 "entry_confirmed_fresh": pos["entry_confirmed_fresh"],
+                                 "entry_scan_mcap": pos["entry_scan_mcap"]})
                 print(f"[shadow_compound_sim] OPEN {cand['chain']} {cand['addr']} "
-                      f"entry_mcap=${pos['entry_mcap']:,.0f} stake=${stake:,.2f} "
+                      f"entry_mcap=${pos['entry_mcap']:,.0f} "
+                      f"(fresh={pos['entry_confirmed_fresh']}, scan=${pos['entry_scan_mcap']:,.0f}) "
+                      f"stake=${stake:,.2f} "
                       f"equity=${eq_pool.equity:,.2f} committed=${eq_pool.committed_usd:,.2f}",
                       flush=True)
 
