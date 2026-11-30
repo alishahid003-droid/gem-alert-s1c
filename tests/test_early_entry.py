@@ -102,6 +102,52 @@ def test_late_coin_is_not_early():
     assert "L2" in t2.sweep(now=T0 + 2400) or True
 
 
+def test_grad_price_glitch_is_rejected_and_logged(tmp_path, monkeypatch):
+    """1 Dec 2026 (Ali: "find out if we can trust the Solana pattern data"): real early_log
+    data showed decision-time mcap_sol readings crashing to a tiny fraction of a coin's
+    recent trading level right after a 'grad' (DEX migration) event -- a one-tick price-read
+    glitch, not a real move. A single such bad tick must be rejected and must NOT silently
+    disappear: it gets logged to logs/mcap_glitch_rejected.jsonl for a later audit."""
+    monkeypatch.chdir(tmp_path)
+    t = EarlyTracker()
+    t.on_create(create("G1", mc=28.0), now=T0)
+    t.on_trade(buy("G1", "w0", 1, 28.0), now=T0 + 5)      # real trading at a sane level
+    rec = t.recs["G1"]
+    assert rec.peak_sol >= 28.0
+    dec = t.on_trade(buy("G1", "w1", 1, 0.5), now=T0 + 6)  # single bad tick: ~1.8% of peak
+    assert rec.mcap_sol >= 28.0, "a single glitch tick must not overwrite mcap_sol"
+    log_path = tmp_path / "logs" / "mcap_glitch_rejected.jsonl"
+    assert log_path.exists(), "a rejected tick must be logged, never silently dropped"
+    row = json.loads(log_path.read_text().strip().splitlines()[-1])
+    assert row["mint"] == "G1" and row["rejected_mcap_sol"] == 0.5
+
+
+def test_genuine_sustained_crash_is_not_blocked_forever(tmp_path, monkeypatch):
+    """Companion to the test above: the guard must not be so strict that a REAL, sustained
+    price collapse (the same low level confirmed across several real ticks) gets stuck
+    rejected forever -- only a single anomalous tick should be caught."""
+    monkeypatch.chdir(tmp_path)
+    t = EarlyTracker()
+    t.on_create(create("G2", mc=28.0), now=T0)
+    t.on_trade(buy("G2", "w0", 1, 28.0), now=T0 + 5)
+    rec = t.recs["G2"]
+    for i, low in enumerate([0.5, 0.48, 0.52, 0.49]):
+        t.on_trade(buy("G2", f"wl{i}", 1, low), now=T0 + 10 + i)
+    assert rec.mcap_sol < 1.0, "a real, repeated crash must eventually be reflected, not blocked forever"
+
+
+def test_normal_price_updates_are_unaffected_by_glitch_guard(tmp_path, monkeypatch):
+    """The guard must only catch a near-zero single-tick anomaly, never ordinary price
+    movement -- confirms the fix doesn't make the tracker blind to real price changes."""
+    monkeypatch.chdir(tmp_path)
+    t = EarlyTracker()
+    t.on_create(create("G3", mc=10.0), now=T0)
+    t.on_trade(buy("G3", "w0", 1, 9.0), now=T0 + 5)
+    assert t.recs["G3"].mcap_sol == 9.0
+    t.on_trade(buy("G3", "w1", 1, 11.0), now=T0 + 6)
+    assert t.recs["G3"].mcap_sol == 11.0
+
+
 def test_sweep_evicts():
     t = EarlyTracker()
     t.on_create(create("S1"), now=T0)

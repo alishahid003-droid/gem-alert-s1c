@@ -26,6 +26,7 @@ of supply, creator dumped, one wallet is most of the buying, sell pressure.
 Honest limits: thresholds are reasoned defaults, UNTUNED. Paper results decide them.
 """
 import os
+import json
 import time
 from typing import Callable, Dict, List, Optional, Set
 
@@ -67,11 +68,65 @@ def _famous_rx():
         _FAMOUS_CACHE[pat] = _re.compile(pat, _re.I) if pat and pat != "off" else _re.compile(r"(?!x)x")
     return _FAMOUS_CACHE[pat]
 
+# 1 Dec 2026 (Ali: asked to check if the Solana/pump.fun early-entry decision data is
+# usable for pattern-mining after real logs showed 'peak_mult' readings of 50x-350x that
+# always reverted to ~1.0x by the end). Root cause, traced from raw early_log events for
+# 6 real mints: every one had the SAME shape -- a real create print around the normal
+# pump.fun bonding-curve mcap, real snap events trading at a sane level for minutes, then a
+# 'grad' (migration to the DEX pool) event, then the VERY NEXT on_trade carrying a
+# marketCapSol reading a tiny fraction of the coin's own recent trading level (e.g. 0.08-1.05
+# SOL right after trading at 28+ SOL) -- a one-tick price-read glitch from the brand-new DEX
+# pool's liquidity not having settled yet, not a real price. on_trade/on_free both overwrote
+# r.mcap_sol unconditionally on any truthy value -- no sanity check existed for a DOWNWARD
+# collapse (the existing upward-jump guard in evaluate() at EARLY_SANITY_MAX_JUMP only catches
+# the opposite direction). Mirrors multichain_sniper.py's own price-sanity pattern
+# (robinhood_chain/base, a separate module, untouched by this fix) but adds the missing
+# downward side here. IMPORTANT, found and corrected during my own offline verification before
+# calling this done: a first draft used r.trades (the LIFETIME trade counter) as the
+# 'already a real crash' signal, which was wrong -- replayed against these exact 6 real mints,
+# it wrongly let every one of them through (r.trades was already 50-385 from normal pre-crash
+# trading, nothing to do with whether the LOW reading itself was confirmed). Replaced with a
+# dedicated low_streak counter on Rec: a reading below EARLY_MCAP_CRASH_FLOOR_PCT (default
+# 10%) of r.peak_sol is rejected and logged UNLESS at least EARLY_MCAP_CRASH_CONFIRM_TICKS
+# (default 3) consecutive readings have already confirmed a similarly low level (within 2x of
+# each other) -- a genuine, sustained crash shows the same low price repeatedly; a glitch is a
+# single bad tick that never recurs. Re-verified against the same 6 real mints after this fix:
+# all 6 correctly rejected (see _verify_glitch_fix_v2.py). Logs every rejected tick to
+# logs/mcap_glitch_rejected.jsonl (mint, rejected value, peak_sol at the time) for an honest
+# week-later audit -- never silently dropped without a trace. Does not touch mcap_sol0.
+_MCAP_GLITCH_LOG = os.path.join("logs", "mcap_glitch_rejected.jsonl")
+
+def _is_mcap_glitch(r, new_mcap: float) -> bool:
+    floor_pct = _f("EARLY_MCAP_CRASH_FLOOR_PCT", 0.10)
+    confirm_ticks = int(_f("EARLY_MCAP_CRASH_CONFIRM_TICKS", 3))
+    if r.peak_sol <= 0 or new_mcap >= r.peak_sol * floor_pct:
+        r.low_streak = 0
+        r.pending_low_mcap = None
+        return False          # not a low reading at all: nothing to track
+    # a low reading: is it confirming a streak already building at a similar level?
+    if r.pending_low_mcap is not None and r.pending_low_mcap > 0 and \
+            (0.5 <= new_mcap / r.pending_low_mcap <= 2.0):
+        r.low_streak += 1
+    else:
+        r.low_streak = 1
+        r.pending_low_mcap = new_mcap
+    if r.low_streak >= confirm_ticks:
+        return False          # confirmed across multiple real ticks: a genuine crash, not a glitch
+    try:
+        os.makedirs("logs", exist_ok=True)
+        with open(_MCAP_GLITCH_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": round(time.time(), 1), "mint": r.mint, "rejected_mcap_sol": new_mcap,
+                                  "peak_sol_at_time": r.peak_sol, "low_streak": r.low_streak}) + "\n")
+    except Exception:
+        pass
+    return True
+
+
 class Rec:
     __slots__ = ("mint", "symbol", "name", "creator", "created", "dev_tokens", "init_sol", "mcap_sol0", "mcap_sol",
                  "buyers", "buys", "sells", "buy_sol", "sell_sol", "creator_sold", "smart", "decided", "trades",
                  "fast", "last_ts", "peak_sol", "free_buys", "free_sells", "free_vol", "free_ts", "free_liq",
-                 "max_buy", "max_buyer")
+                 "max_buy", "max_buyer", "low_streak", "pending_low_mcap")
 
     def __init__(self, mint, symbol, name, creator, created, dev_tokens, init_sol, mcap_sol):
         self.mint, self.symbol, self.name, self.creator, self.created = mint, symbol, name, creator, created
@@ -91,6 +146,8 @@ class Rec:
         self.free_liq = None    # 26 Oct: pool liquidity$ at the DexScreener snapshot -- catches thin-pool rugs the free path let through
         self.max_buy = 0.0                    # biggest single non-creator buy (SOL) and who made it: the 'insider / big fresh wallet' signal
         self.max_buyer = ""
+        self.low_streak = 0          # consecutive readings confirming the SAME low level (see _is_mcap_glitch)
+        self.pending_low_mcap = None  # the low value being confirmed, so a streak can't be gamed by drifting
 
 
 def _num(x) -> float:
@@ -153,7 +210,7 @@ class EarlyTracker:
         who, sol = e.get("traderPublicKey"), _num(e.get("solAmount"))
         kind = (e.get("txType") or "").lower()
         mc = _num(e.get("marketCapSol"))
-        if mc:
+        if mc and not _is_mcap_glitch(r, mc):
             r.mcap_sol = mc
             r.peak_sol = max(r.peak_sol, mc)
         r.last_ts = now
@@ -189,7 +246,7 @@ class EarlyTracker:
         r.free_buys, r.free_sells, r.free_vol, r.free_ts = int(buys or 0), int(sells or 0), float(vol_usd or 0), now
         if liquidity_usd is not None:
             r.free_liq = float(liquidity_usd)
-        if mcap_sol and mcap_sol > 0:
+        if mcap_sol and mcap_sol > 0 and not _is_mcap_glitch(r, mcap_sol):
             r.mcap_sol = mcap_sol
             r.peak_sol = max(r.peak_sol, mcap_sol)
         return self.evaluate(mint, now)
