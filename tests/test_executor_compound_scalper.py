@@ -186,6 +186,65 @@ def test_open_scalp_failure_leaves_pool_untouched(monkeypatch):
     assert pool["trades_this_session"] == 1  # attempt still counted
 
 
+def test_open_scalp_refuses_buy_when_fresh_ratio_breaches_ceiling(monkeypatch):
+    # 30 Nov 2026: real regression found and fixed -- the 29 Nov entry-confirm fix
+    # re-priced entry_mcap from a fresh DexScreener snapshot but never re-checked
+    # multichain_sniper.py's own proven, backtested MC_MAX_MCAP_LIQ_RATIO (1.4x)
+    # ceiling against that NEW price. A coin that pumped between scan time and the
+    # real buy could sail past the validated ceiling with real money. This pins the
+    # fix: buy_fn must NEVER fire when the fresh ratio is over the ceiling, and the
+    # pool/balance must stay completely untouched (same as any other refused entry).
+    compound_scalper.init_pool(seed_usd=30.0)
+    buy_calls = []
+
+    def _tracking_buy(token, usd):
+        buy_calls.append((token, usd))
+        return ExecutionResult(True, "ok", tx_signature="sig_should_not_happen",
+                                filled_usd=usd, filled_amount_tokens=1000.0)
+
+    monkeypatch.setattr(swap_executor, "execute_buy_solana", _tracking_buy)
+    monkeypatch.setitem(compound_scalper._BUY_FN, "solana", swap_executor.execute_buy_solana)
+
+    # fresh snapshot: mcap 70,000 / liquidity 40,000 = 1.75x -- over the 1.4x ceiling
+    fake_snap = {"price_usd": 0.001, "mcap_usd": 70_000.0, "liquidity_usd": 40_000.0}
+    monkeypatch.setattr("layers.layer0_scoring.fetch_dexscreener_snapshot",
+                         lambda chain, addr: fake_snap)
+
+    result = compound_scalper.open_scalp("solana", "MintA", 22.5, entry_mcap=50_000, reason="test")
+
+    assert result["ok"] is False
+    assert "1.4" in result["reason"]
+    assert buy_calls == []  # the real buy must NEVER have fired
+
+    pool = compound_scalper._get_pool()
+    assert pool["open_position"] is None
+    assert pool["balance_usd"] == 30.0  # untouched -- nothing was actually bought
+    assert pool["trades_this_session"] == 0  # never even counted as an attempt -- refused pre-buy
+
+
+def test_open_scalp_proceeds_when_fresh_ratio_within_ceiling(monkeypatch):
+    # Same fresh-confirm path, but the ratio is comfortably under 1.4x -- the real
+    # buy must still fire normally, proving the new check doesn't block good entries.
+    compound_scalper.init_pool(seed_usd=30.0)
+    ok_result = ExecutionResult(True, "ok", tx_signature="sig456", filled_usd=22.5, filled_amount_tokens=1000.0)
+    monkeypatch.setattr(swap_executor, "execute_buy_solana", lambda token, usd: ok_result)
+    monkeypatch.setitem(compound_scalper._BUY_FN, "solana", swap_executor.execute_buy_solana)
+
+    # fresh snapshot: mcap 44,000 / liquidity 40,000 = 1.1x -- comfortably under 1.4x
+    fake_snap = {"price_usd": 0.001, "mcap_usd": 44_000.0, "liquidity_usd": 40_000.0}
+    monkeypatch.setattr("layers.layer0_scoring.fetch_dexscreener_snapshot",
+                         lambda chain, addr: fake_snap)
+
+    result = compound_scalper.open_scalp("solana", "MintA", 22.5, entry_mcap=50_000, reason="test")
+    assert result["ok"] is True
+
+    pool = compound_scalper._get_pool()
+    assert pool["open_position"]["token"] == "MintA"
+    assert pool["open_position"]["entry_mcap"] == 44_000.0  # used the fresh price, not the stale scan mcap
+    assert pool["open_position"]["entry_confirmed_fresh"] is True
+    assert pool["balance_usd"] == pytest.approx(30.0 - 22.5)
+
+
 # --- evaluate_exit / check_and_manage ------------------------------------
 
 def _open_test_position(entry_mcap=100_000, opened_ts=None, amount_tokens=1000.0, position_usd=22.5,

@@ -464,6 +464,9 @@ _BUY_FN = {
 }
 
 
+MC_MAX_MCAP_LIQ_RATIO = float(os.environ.get("MC_MAX_MCAP_LIQ_RATIO", "1.4"))
+
+
 def _confirm_entry_mcap(chain: str, token: str, scan_mcap: Optional[float]) -> tuple:
     """29 Nov 2026 (Ali: "why are losses blowing through the 0.70x hard stop, investigate
     properly" -- shared root cause traced in shadow_compound_sim_v3.py's own
@@ -476,17 +479,34 @@ def _confirm_entry_mcap(chain: str, token: str, scan_mcap: Optional[float]) -> t
     buy fires, same primary source the rest of the system already uses for live management
     (layers/layer0_scoring.fetch_dexscreener_snapshot) -- no new API surface. Falls back to
     the scan-time mcap unchanged if the fresh fetch fails or returns nothing usable, so a
-    transient DexScreener miss never blocks a real trade."""
+    transient DexScreener miss never blocks a real trade.
+
+    30 Nov 2026 (Ali: "why are there so many losses... investigate properly" -- real finding:
+    5 of 27 real shadow-sim trades had a CONFIRMED entry ratio >= 1.4x even though every one
+    correctly passed multichain_sniper.py's own scan-time mcap/liq ratio gate, the proven,
+    backtested 82.5%-win-rate rule at that file's line ~394. This fix introduced that exact
+    gap on the REAL side too: it re-priced entry_mcap but never re-checked the ratio against
+    the NEW price, so a coin that pumped between scan and the real buy could sail straight
+    past the validated 1.4x ceiling with REAL money. Re-checking liquidity_usd from the SAME
+    snapshot call (no extra API cost) and re-applying the identical rule closes it -- if the
+    FRESH ratio is now over the ceiling, returns (None, False, True) so open_scalp refuses the
+    buy entirely rather than letting it through with money on the line. Fails open (never
+    rejects) only on missing/zero liquidity data, matching the original check's own
+    fail-open rule."""
     try:
         from layers.layer0_scoring import fetch_dexscreener_snapshot
         snap = fetch_dexscreener_snapshot(chain, token)
         if snap and snap.get("mcap_usd"):
             fresh = float(snap["mcap_usd"])
             if fresh > 0:
-                return fresh, True
+                fresh_liq = snap.get("liquidity_usd")
+                if fresh_liq is not None and fresh_liq > 0:
+                    if (fresh / fresh_liq) >= MC_MAX_MCAP_LIQ_RATIO:
+                        return None, False, True
+                return fresh, True, False
     except Exception:
         pass
-    return scan_mcap, False
+    return scan_mcap, False, False
 
 
 def open_scalp(chain: str, token: str, position_usd: float, entry_mcap: Optional[float], reason: str,
@@ -497,13 +517,21 @@ def open_scalp(chain: str, token: str, position_usd: float, entry_mcap: Optional
     debits the balance. On failure, still counts against
     trades_this_session (a failed attempt still used a cycle) but leaves
     the pool otherwise untouched so the same candidate isn't silently
-    retried forever by a caller that doesn't check has an open position."""
+    retried forever by a caller that doesn't check has an open position.
+
+    30 Nov 2026: refuses the buy BEFORE it fires (not after) if the fresh confirm check
+    finds the coin has already moved past the proven 1.4x mcap/liquidity ceiling -- this
+    is real money, so the check must gate buy_fn() itself, not just the record kept after."""
     buy_fn = _BUY_FN.get(chain)
     if buy_fn is None:
         return {"ok": False, "reason": f"no buy path for chain '{chain}'"}
 
     scan_mcap = entry_mcap
-    entry_mcap, entry_confirmed_fresh = _confirm_entry_mcap(chain, token, scan_mcap)
+    entry_mcap, entry_confirmed_fresh, ratio_rejected = _confirm_entry_mcap(chain, token, scan_mcap)
+    if ratio_rejected:
+        return {"ok": False, "reason": f"entry refused: fresh mcap/liquidity ratio moved past "
+                                      f"{MC_MAX_MCAP_LIQ_RATIO}x ceiling between scan and buy "
+                                      f"(scan_mcap=${scan_mcap:,.0f})"}
 
     result = buy_fn(token, position_usd)
 

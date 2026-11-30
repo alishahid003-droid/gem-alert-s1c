@@ -346,6 +346,9 @@ def _new_candidates(since_ts, already_open_or_closed):
     return out
 
 
+MC_MAX_MCAP_LIQ_RATIO = float(os.environ.get("MC_MAX_MCAP_LIQ_RATIO", "1.4"))
+
+
 def _confirm_entry_price(chain, addr, scan_mcap):
     """29 Nov 2026 (Ali: "why are losses blowing through the 0.70x hard stop, investigate
     properly") -- real trace data showed 19 of 21 big stop_loss losses had entry_mcap ==
@@ -360,23 +363,45 @@ def _confirm_entry_price(chain, addr, scan_mcap):
     moment of opening, using the same primary source _fetch_mcaps already uses for ongoing
     management -- no new API surface, same budget. Falls back to the scanner's scan-time
     mcap unchanged if the fresh fetch fails or returns nothing usable (never blocks an open
-    on missing data, matching _confirm_close_price's own never-block convention)."""
+    on missing data, matching _confirm_close_price's own never-block convention).
+
+    30 Nov 2026 (Ali: "why are there so many losses... investigate properly" -- real
+    finding: 5 of 27 real matched trades had a CONFIRMED entry ratio >= 1.4x even though every
+    one of them correctly passed multichain_sniper.py's own scan-time mcap/liq ratio gate
+    (the proven, backtested 82.5%-win-rate rule at line ~394 there). This fix introduced that
+    exact gap: it re-prices the entry but never re-checks the ratio against the NEW price, so a
+    coin that pumped between scan and open could sail straight past the validated 1.4x ceiling.
+    Re-checking liquidity_usd from the SAME snapshot call (no extra API cost) and re-applying
+    the identical rule here closes it -- if the FRESH ratio is now over the ceiling, the open is
+    refused and this returns (None, False, True) so the caller skips the candidate instead of
+    opening a position the original filter would never have allowed. Fails open (never rejects)
+    only on missing/zero liquidity data, exactly like the original check's own fail-open rule --
+    this never invents a rejection from data it doesn't have."""
     try:
         from layers.layer0_scoring import fetch_dexscreener_snapshot
         snap = fetch_dexscreener_snapshot(chain, addr)
         if snap and snap.get("mcap_usd"):
             fresh = float(snap["mcap_usd"])
             if fresh > 0:
-                return fresh, True
+                fresh_liq = snap.get("liquidity_usd")
+                if fresh_liq is not None and fresh_liq > 0:
+                    if (fresh / fresh_liq) >= MC_MAX_MCAP_LIQ_RATIO:
+                        return None, False, True
+                return fresh, True, False
     except Exception:
         pass
-    return scan_mcap, False
+    return scan_mcap, False, False
 
 
 def _make_pos(cand, now, stake_usd):
     from executor.paper_ledger import _cost_pct
     scan_mcap = float(cand["mcap"])
-    entry_mcap, confirmed = _confirm_entry_price(cand["chain"], cand["addr"], scan_mcap)
+    entry_mcap, confirmed, ratio_rejected = _confirm_entry_price(cand["chain"], cand["addr"], scan_mcap)
+    if ratio_rejected:
+        # 30 Nov 2026: fresh confirmed price pushed mcap/liq past the proven 1.4x ceiling --
+        # the candidate passed multichain_sniper.py's own scan-time gate, but the coin moved
+        # before this shadow sim actually opened it. Signal the caller to skip, not open.
+        return None
     liq = cand.get("liq")
     return {
         "id": f"shadow:{cand['chain']}:{cand['addr']}:{int(now)}",
@@ -569,6 +594,15 @@ def main():
                                      "committed_usd": eq_pool.committed_usd})
                     continue
                 pos = _make_pos(cand, now, stake)
+                if pos is None:
+                    # 30 Nov 2026: fresh-price ratio re-check rejected this candidate (mcap/liq
+                    # moved past the proven 1.4x ceiling between scan and open). Capital was
+                    # never committed (eq_pool.open_stake() hasn't run yet at this point), so
+                    # nothing to release -- just skip, same as the other skip_* paths above.
+                    _append_shadow({"event": "skip_ratio_moved", "ts": now, "chain": cand["chain"],
+                                     "addr": cand["addr"], "scan_mcap": cand["mcap"]})
+                    seen.add((cand["chain"], cand["addr"]))
+                    continue
                 key = (cand["chain"], cand["addr"])
                 open_positions[key] = pos
                 seen.add(key)
