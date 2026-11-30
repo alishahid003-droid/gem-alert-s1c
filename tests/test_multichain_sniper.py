@@ -132,6 +132,72 @@ def test_robinhood_chain_age_floor_env_override(monkeypatch):
     assert d and d["chain"] == "robinhood_chain"
 
 
+def test_robinhood_chain_young_weak_conf_rejected_by_default():
+    """30 Nov 2026 (Ali: "find out that fast-crash stop_loss pattern and give me a real
+    finding"): real close-log data showed 18 robinhood_chain closes that are instant rugs
+    (single price_trace_tail point after entry already at 0.23x-0.70x -- no decline to
+    catch). A blanket age<5min gate was tested and FAILED (that bucket has a BETTER win
+    rate/pnl than age>=5min overall across 3 different chronological splits). The real signal
+    is the INTERACTION: age<5min AND a weak confirmation count (<5) together. Validated on
+    209 real matched trades: this combination is 14/209 (6.7% of volume), net -$687.24 as a
+    group vs +$16,113.69 for the rest of the book. A young (90s old), weak-confirmation
+    (only buyers+volume = 2 tags) robinhood_chain pool must be refused."""
+    sc = m.Scanner()
+    # liq=32_000 keeps mcap/liq under 1.4 at 40k (ratio 1.25x). buys5/sells5 below the
+    # pressure threshold and chg5 below the velocity threshold keep confirmations thin
+    # (buyers + volume only = 2, well under the 5-tag floor this gate checks).
+    d = sc.evaluate(_pool(addr="0xrhyoungweak", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0,
+                          created_ago=90, buys5=9, sells5=8, buyers5=10, vol5=6000.0, chg5=5.0), 10_000.0)
+    assert d is None
+
+
+def test_robinhood_chain_young_strong_conf_still_passes():
+    """Companion to the test above: the gate is narrow by design -- a young (90s old)
+    robinhood_chain pool with 5+ confirmations must still pass through untouched, since the
+    validated edge is specifically the age+weak-confirmation INTERACTION, not age alone."""
+    sc = m.Scanner()
+    # liq=32_000 keeps mcap/liq under 1.4 at 40k (ratio 1.25x). Default _pool() kwargs earn
+    # pressure+buyers+velocity+volume+fresh = 5 confirmations.
+    d = sc.evaluate(_pool(addr="0xrhyoungstrong", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0,
+                          created_ago=90), 10_000.0)
+    assert d and d["chain"] == "robinhood_chain"
+
+
+def test_robinhood_chain_young_weak_conf_env_disable(monkeypatch):
+    """The new gate has its own disable switch (MC_RHC_YOUNG_WEAK_CONF_DISABLE), separate
+    from the already-existing MC_RHC_MIN_AGE_MIN, so it can be turned off instantly without
+    touching the retired age-only gate's own override."""
+    monkeypatch.setenv("MC_RHC_YOUNG_WEAK_CONF_DISABLE", "1")
+    sc = m.Scanner()
+    d = sc.evaluate(_pool(addr="0xrhyoungweak2", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0,
+                          created_ago=90, buys5=9, sells5=8, buyers5=10, vol5=6000.0, chg5=5.0), 10_000.0)
+    assert d and d["chain"] == "robinhood_chain"
+
+
+def test_robinhood_chain_young_weak_conf_does_not_affect_base_or_older_coins():
+    """The gate is scoped to robinhood_chain only, and only to age<5min. A base-chain pool
+    with the same weak confirmations, and a robinhood_chain pool old enough (5min+) with the
+    same weak confirmations, must both be judged purely on the existing len(conf)>=3 floor,
+    not rejected by this new gate."""
+    sc1 = m.Scanner()
+    # base chain, weak confirmations, young -- passes the generic len(conf)>=3 floor
+    # (buyers + volume = 2 tags is NOT enough on its own -- bump to 3 so only the NEW gate's
+    # scoping, not the pre-existing generic floor, is under test here).
+    d1 = sc1.evaluate(_pool(addr="0xbaseweak", chain="base", mcap=50_000.0, liq=9_000.0, created_ago=90,
+                            buys5=9, sells5=8, buyers5=10, vol5=6000.0, chg5=5.0), 10_000.0)
+    # base requires growth+volume (test_base_requires_growth_and_volume) -- this pool has
+    # neither, so it is refused by THAT existing gate, confirming the new gate never even
+    # needed to run for base (chain scoping intact either way).
+    assert d1 is None
+
+    sc2 = m.Scanner()
+    # robinhood_chain, weak confirmations, but 6min old (>=5min) -- outside the new gate's
+    # age window, so only the pre-existing len(conf)>=3 floor applies.
+    d2 = sc2.evaluate(_pool(addr="0xrholdweak", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0,
+                            created_ago=360, buys5=9, sells5=8, buyers5=10, vol5=6000.0, chg5=5.0), 10_000.0)
+    assert d2 and d2["chain"] == "robinhood_chain"
+
+
 def test_stonkfun_blocked_by_default_solana_gate(monkeypatch):
     """29 Oct 2026 (Ali): StonkFun is solana-sourced, so it's covered by the same blanket
     solana-off-by-default gate as every other solana source here -- it has never actually

@@ -447,6 +447,26 @@ class Scanner:
             conf.append("graduating")
         if b is not None and s is not None and s > 1.5 * max(b, 1):
             return None                                   # being dumped
+        # 30 Nov 2026 (Ali: "find out that fast-crash stop_loss pattern and give me a real
+        # finding"): real close-log data (price_trace_tail field, first used this session)
+        # showed 18 robinhood_chain closes that are instant rugs -- exactly ONE price check
+        # after entry, already at 0.23x-0.70x, no decline to catch. Tested blocking all
+        # age<5min entries first: FAILED -- that bucket has a BETTER win rate and pnl than
+        # age>=5min overall (chronological 50/50, 60/40, 70/30 splits all agree), so a blanket
+        # age floor would throw away real profit (matches the 28 Oct 2026 finding above that
+        # age-only gating doesn't generalize on the $30k+ bucket -- re-confirmed, not
+        # duplicated). The real, validated signal is the INTERACTION: age<5min AND a weak
+        # confirmation count (<5) together, not age alone. Checked on 209 real matched
+        # robinhood_chain closes (candidate_eval.jsonl joined to shadow_compound_sim.jsonl):
+        # this combination is 14/209 trades (6.7% of volume), net -$687.24 as a group (21.4%
+        # win rate) vs the +$16,113.69 the rest of the book makes. Direction held across
+        # 50/50, 60/40 and 70/30 chronological splits. Narrow and surgical on purpose --
+        # does not touch base or solana, does not touch robinhood_chain coins that are either
+        # older than 5min OR have 5+ confirmations. Env override (default 0 = gate active, as
+        # found) rather than hardcoded, same convention as MC_RHC_MIN_AGE_MIN above, in case a
+        # larger sample later shows this needs retiring too.
+        if rhc and age_min < _f("MC_RHC_YOUNG_WEAK_CONF_AGE_MIN", 5.0) and len(conf) < _f("MC_RHC_YOUNG_WEAK_CONF_FLOOR", 5.0) and not _f("MC_RHC_YOUNG_WEAK_CONF_DISABLE", 0.0):
+            return None
         need = int(_f("MC_MIN_CONF_STONK" if p["src"] == "stonkfun" else "MC_MIN_CONF", 2 if p["src"] == "stonkfun" else 3))
         if len(conf) < need or (momentum and len(conf) < 4) or (big and len(conf) < 5):
             return None
