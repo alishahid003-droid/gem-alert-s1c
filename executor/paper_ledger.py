@@ -988,6 +988,69 @@ def manage(snapshot_fn: Optional[Callable[[str, str], Optional[dict]]] = None, n
                     and now - pos["unpriced_since"] >= minutes_needed * 60):
                 reason = ("never priceable since entry (pool not indexed / dead on arrival)" if never_priced
                           else "no longer priceable (delisted/rugged)")
+                # 1 Dec 2026 (Ali: "what happens to a REAL $1,000 stake in a feed outage -- I
+                # dont want it just vanishing, I want minimum damage, no manual approval, no
+                # open-ended wait"): a never-priced coin is still refused a real sell below
+                # (DexScreener/GeckoTerminal never confirmed it was ever a real, tradeable pool,
+                # so there is nothing to attempt a swap against -- same posture as before this
+                # fix). A coin that WAS priced and then lost its feed is different: the price
+                # dashboards (DexScreener/GeckoTerminal) and the DEX pool that actually executes
+                # a swap are two SEPARATE things -- a dashboard can go blind while the pool itself
+                # is still perfectly tradeable. For exactly that case, and ONLY for a real
+                # (live_ok=True) robinhood_chain/base position with real tokens actually held,
+                # attempt one real sell via swap_executor.execute_sell() -- the exact same proven
+                # path every normal stop-loss/trailing-stop exit already uses -- BEFORE accepting
+                # a write-off. Whatever price the DEX router's own quote returns at that moment
+                # IS the true floor the market can currently offer; nothing this bot could compute
+                # from a dashboard would ever beat the pool's own live number, so this is the
+                # minimum-damage outcome by construction, not a guess. If the swap itself genuinely
+                # fails (no route / zero liquidity -- a hard fact from the chain, not an API being
+                # slow), THAT is real, distinct confirmation the pool is dead, logged as
+                # "sell_attempt_failed_pool_dead" so it is never again confused in the data with
+                # today's catch-all "no price data" reason, which conflated a dead pool with a
+                # merely-blind dashboard. No manual approval anywhere in this path -- it fires
+                # automatically the instant the existing (unchanged) unpriced-timeout fires, same
+                # as every other automatic exit rule in this file.
+                _live_tokens_original = pos.get("live_amount_tokens_original")
+                _attempted_real_sell = False
+                if (not never_priced and pos.get("live") and pos.get("live_ok")
+                        and _live_tokens_original and pos["chain"] in ("robinhood_chain", "base")):
+                    _live_tokens_held = pos.get("live_amount_tokens") or 0.0
+                    if _live_tokens_held > 0:
+                        _attempted_real_sell = True
+                        try:
+                            from executor import swap_executor
+                            _sell_result = swap_executor.execute_sell(
+                                pos["chain"], pos["token"], _live_tokens_held,
+                                "feed outage write-off -- minimum-damage real sell attempt")
+                        except Exception as _sell_exc:  # noqa: BLE001
+                            _sell_result = None
+                            _sell_exc_reason = f"real sell attempt raised: {_sell_exc}"
+                        if _sell_result is not None and _sell_result.ok:
+                            _real_proceeds = _sell_result.filled_usd or 0.0
+                            pos["proceeds_usd"] = pos.get("proceeds_usd", 0.0) + _real_proceeds
+                            pos["remaining"] = 0.0
+                            pos["live_amount_tokens"] = 0.0
+                            pos["live_last_sell_ok"] = True
+                            pos["live_last_sell_reason"] = _sell_result.reason
+                            closed_now.append(_close(
+                                pos, "feed_outage_real_sell",
+                                f"feed lost for {minutes_needed:.0f}+min; real sell executed at the "
+                                f"pool's own live quote (minimum-damage exit, not a write-off): "
+                                f"{_sell_result.reason}", now))
+                            book.pop(pid, None)
+                            continue
+                        else:
+                            _fail_reason = (_sell_result.reason if _sell_result is not None
+                                             else _sell_exc_reason)
+                            reason = (f"sell attempted at feed-outage write-off and FAILED "
+                                      f"(pool confirmed dead, not just an unpriced dashboard): "
+                                      f"{_fail_reason}")
+                            pos["live_last_sell_ok"] = False
+                            pos["live_last_sell_reason"] = _fail_reason
+                            closed_now.append(_close(pos, "sell_attempt_failed_pool_dead", reason, now))
+                            book.pop(pid, None)
+                            continue
                 closed_now.append(_close(pos, "written_off", reason, now))
                 book.pop(pid, None)
             continue

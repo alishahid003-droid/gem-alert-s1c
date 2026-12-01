@@ -75,6 +75,23 @@ def _log_candidate_eval(p: dict, now: float, age_min: float, confirmations, lane
             "n_confirmations": len(confirmations) if confirmations is not None else None,
             "lanes": list(lanes) if lanes else [],
             "qualifies_sprint": bool(lanes and "sprint" in lanes),
+            # 1 Dec 2026 (Ali: "there must be something existing in our data... find and analyze"
+            # -- the no-pop pattern investigation): these 5-min trade-pressure fields are already
+            # read into p at the top of Scanner.evaluate() (buys5/sells5/buyers5/vol5/chg5/chg1h)
+            # and used to DECIDE confirmations/lanes above, but were never themselves logged here --
+            # so every past no-pop-vs-winner comparison could only see the final yes/no confirmation
+            # tags, never the actual underlying numbers that produced them. Purely additive (same
+            # convention as the 19 Nov mcap/liq addition above): reads fields already present on p,
+            # changes nothing about what gets logged for confirmations/lanes/mcap/liq, and changes
+            # no trading decision at all. Lets a future pattern search test the real numbers
+            # ("5-min buyer count under X", "5-min volume under $Y") instead of only the coarser
+            # boolean tags, once enough post-deploy data accumulates.
+            "buys5": p.get("buys5"),
+            "sells5": p.get("sells5"),
+            "buyers5": p.get("buyers5"),
+            "vol5": p.get("vol5"),
+            "chg5": p.get("chg5"),
+            "chg1h": p.get("chg1h"),
         }
         os.makedirs(os.path.dirname(_CANDIDATE_EVAL_LOG), exist_ok=True)
         with open(_CANDIDATE_EVAL_LOG, "a", encoding="utf-8") as f:

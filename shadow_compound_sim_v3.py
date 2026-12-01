@@ -798,6 +798,36 @@ def main():
                                 # shown as $0.0). Still flagged as stuck_illiquid/not excluded from
                                 # win-loss stats either way -- only the pnl NUMBER was wrong, not
                                 # whether this counts as a clean win.
+                                # 1 Dec 2026 (Ali: "what happens to a REAL $1,000 stake in a feed outage -- minimum damage, no manual approval, no open-ended wait"): the real-system fix
+                                # (executor/paper_ledger.py) attempts one real on-chain sell before accepting
+                                # a write-off, since the DEX pool that executes a swap and the dashboards
+                                # (DexScreener/GeckoTerminal) that report a price are two separate things --
+                                # a dashboard going blind does not mean the pool itself is dead. Shadow has no
+                                # real wallet to swap from (paper-only, by design -- never attempt a real
+                                # trade here), so its honest mirror of that same principle is to try ONE more
+                                # independent, targeted GeckoTerminal single-TOKEN lookup (not the batch
+                                # /new_pools call already tried every cycle above) right at the write-off
+                                # moment, before accepting the loss -- giving the SAME "try harder before
+                                # calling it dead" chance the real fix gives, without pretending shadow can
+                                # execute a swap it has no wallet for.
+                                _last_gasp_mc = None
+                                if pos["ever_priced"]:
+                                    try:
+                                        from layers.layer14_revival import _gt_token_fallback, GT_FALLBACK_CHAINS
+                                        if chain in GT_FALLBACK_CHAINS:
+                                            _lg = _gt_token_fallback(chain, addr)
+                                            if _lg and _lg.get("mcap_usd"):
+                                                _last_gasp_mc = float(_lg["mcap_usd"])
+                                    except Exception:
+                                        _last_gasp_mc = None
+                                if _last_gasp_mc and _last_gasp_mc > 0:
+                                    # pool is still alive after all -- resume normal management instead of
+                                    # writing off; treat this exactly like any other fresh price tick.
+                                    pos["unpriced_cycles"] = 0
+                                    pos.pop("unpriced_since", None)
+                                    pos["peak_mcap"] = max(pos["peak_mcap"], _last_gasp_mc)
+                                    pos["price_trace"].append({"ts": now, "mult": round(_last_gasp_mc / pos["entry_mcap"], 4)})
+                                    continue
                                 real_pnl = round(pos["proceeds_usd"] - stk, 2)
                                 eq_pool.close_stake(stk, real_pnl)
                                 stats["stuck_no_price"] += 1
@@ -807,7 +837,8 @@ def main():
                                                             f"{age_min:.0f}min (thin/new pool, no source ever "
                                                             "indexed it)" if not pos["ever_priced"] else
                                                             f"no price data after {age_min:.0f}min (was priced "
-                                                            "before, then lost feed) -- "
+                                                            "before, then lost feed; one last-gasp GeckoTerminal "
+                                                            "token lookup also found nothing) -- "
                                                             "counted as STUCK/ILLIQUID, not excluded from stats"),
                                                  "ever_priced": pos["ever_priced"],
                                                  "entry_mcap": pos["entry_mcap"], "peak_mcap": pos["peak_mcap"],

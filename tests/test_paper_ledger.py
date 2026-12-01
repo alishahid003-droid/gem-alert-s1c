@@ -116,6 +116,96 @@ def test_priced_then_goes_dark_keeps_the_longer_grace_period(monkeypatch):
     assert "delisted/rugged" in r["close_reason"]
 
 
+def test_feed_outage_write_off_attempts_real_sell_first_and_uses_real_proceeds(monkeypatch):
+    """1 Dec 2026 (Ali: "what happens to a REAL $1,000 stake in a feed outage -- I dont want
+    it just vanishing, I want minimum damage, no manual approval, no open-ended wait"): a real
+    (live_ok=True) robinhood_chain/base position that was priced once and then lost its feed must
+    NOT be silently written off at $0 proceeds the way a never-priced/dead-on-arrival coin is --
+    it must attempt one real sell via swap_executor.execute_sell() first (the exact same path
+    every normal stop-loss exit already uses), and book whatever REAL proceeds that sell returns.
+    This is the minimum-damage path: the DEX pool's own live quote at that moment is the true
+    floor the market can offer, which a dashboard going blind cannot change."""
+    pl.open_paper("robinhood_chain", "REALCOIN", "early_sprint", "early_sprint", 1000.0, 100_000,
+                  now=T0, strategy="early", exit_profile="sprint", module="sprint", live=True)
+    book = pl._open()
+    pos = book["early_sprint:robinhood_chain:REALCOIN"]
+    pos["live_ok"] = True
+    pos["live_amount_tokens_original"] = 500_000.0
+    pos["live_amount_tokens"] = 500_000.0
+    state.set_value(pl.OPEN_KEY, book)
+
+    class _FakeOkResult:
+        ok = True
+        reason = "sold via fake router quote"
+        filled_usd = 410.0          # a real, honest, worse-than-entry price -- not zero, not a guess
+        filled_amount_tokens = 500_000.0
+
+    def _fake_execute_sell(chain, token, amount_tokens, reason):
+        assert chain == "robinhood_chain" and token == "REALCOIN"
+        assert amount_tokens == 500_000.0
+        return _FakeOkResult()
+
+    import executor.swap_executor as swap_executor
+    monkeypatch.setattr(swap_executor, "execute_sell", _fake_execute_sell)
+
+    pl.manage(snap(100_000), now=T0 + 60)        # priced successfully once
+    base = T0 + 60
+    for i in range(int(pl.UNPRICEABLE_CYCLES_BEFORE_WRITE_OFF)):
+        pl.manage(lambda c, t: None, now=base + i + 1)
+    unpriced_since = pl._open()["early_sprint:robinhood_chain:REALCOIN"]["unpriced_since"]
+    pl.manage(lambda c, t: None, now=unpriced_since + pl.UNPRICEABLE_MINUTES_BEFORE_WRITE_OFF * 60 + 30)
+
+    rows = [r for r in pl._closed() if r["id"] == "early_sprint:robinhood_chain:REALCOIN"]
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["exit_type"] == "feed_outage_real_sell"
+    assert r["proceeds_usd"] == pytest.approx(410.0)
+    assert r["pnl_usd"] == pytest.approx(410.0 - 1000.0)          # real, honest loss -- not -1000.0
+    assert r["pnl_usd"] != pytest.approx(-1000.0), "must not be a blind 100% write-off"
+
+
+def test_feed_outage_write_off_falls_back_to_written_off_when_real_sell_fails(monkeypatch):
+    """Companion to the test above: when the pool genuinely has no route/liquidity left (a hard
+    fact from the chain, not a slow API), the real sell attempt fails and this MUST still close
+    the position (never leave it open forever) -- but tagged distinctly from both a normal
+    write-off and a successful feed-outage sell, so the two failure modes are never confused in
+    the data again."""
+    pl.open_paper("robinhood_chain", "DEADCOIN", "early_sprint", "early_sprint", 500.0, 100_000,
+                  now=T0, strategy="early", exit_profile="sprint", module="sprint", live=True)
+    book = pl._open()
+    pos = book["early_sprint:robinhood_chain:DEADCOIN"]
+    pos["live_ok"] = True
+    pos["live_amount_tokens_original"] = 250_000.0
+    pos["live_amount_tokens"] = 250_000.0
+    state.set_value(pl.OPEN_KEY, book)
+
+    class _FakeFailResult:
+        ok = False
+        reason = "no route: pool has zero liquidity"
+        filled_usd = None
+        filled_amount_tokens = None
+
+    def _fake_execute_sell(chain, token, amount_tokens, reason):
+        return _FakeFailResult()
+
+    import executor.swap_executor as swap_executor
+    monkeypatch.setattr(swap_executor, "execute_sell", _fake_execute_sell)
+
+    pl.manage(snap(100_000), now=T0 + 60)
+    base = T0 + 60
+    for i in range(int(pl.UNPRICEABLE_CYCLES_BEFORE_WRITE_OFF)):
+        pl.manage(lambda c, t: None, now=base + i + 1)
+    unpriced_since = pl._open()["early_sprint:robinhood_chain:DEADCOIN"]["unpriced_since"]
+    pl.manage(lambda c, t: None, now=unpriced_since + pl.UNPRICEABLE_MINUTES_BEFORE_WRITE_OFF * 60 + 30)
+
+    rows = [r for r in pl._closed() if r["id"] == "early_sprint:robinhood_chain:DEADCOIN"]
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["exit_type"] == "sell_attempt_failed_pool_dead"
+    assert "pool confirmed dead" in r["close_reason"]
+    assert r["pnl_usd"] == pytest.approx(-500.0)      # still a full loss -- but now HONESTLY labeled
+
+
 def test_moonbag_rung_and_trailing():
     pl.open_paper("solana", "M", "stage1", "score_band_A", 30, 100_000, now=T0)
     pl.manage(snap(160_000), now=T0 + 60)       # breakeven lock
