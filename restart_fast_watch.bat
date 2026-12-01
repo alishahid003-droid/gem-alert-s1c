@@ -9,5 +9,5 @@ powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $
 timeout /t 3 /nobreak > nul
 echo Starting one fast watcher (minimized window "GemAlert FastWatch")...
 start "GemAlert FastWatch" /min cmd /c "%~dp0run_fast_watch.bat"
-timeout /t 5 /nobreak > nul
+timeout /t 8 /nobreak > nul
 powershell -NoProfile -Command "$n = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -match 'worker_fast_watch' }).Count; if ($n -eq 1) { Write-Host 'OK: exactly one fast watcher running.' } else { Write-Host ('WARNING: ' + $n + ' fast watcher(s) running') }"
