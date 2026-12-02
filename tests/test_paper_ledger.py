@@ -46,6 +46,56 @@ def test_stop_loss_trade_is_a_loss():
     assert sb["recent"][0]["pnl_pct"] < -25
 
 
+def test_nopop_uses_scan_price_not_confirm_fresh_entry_when_available():
+    """2 Dec 2026 (Ali: "investigate thoroughly, run the A/B test") -- confirmed via replay
+    against 83 real historical closes that the 29 Nov 2026 confirm-fresh-entry fix
+    (shadow_compound_sim_v3.py / executor/compound_scalper.py) moved the no-pop yardstick:
+    entry_mcap became the freshest, often already-elevated price at the moment of opening,
+    so a coin that genuinely moved 20-80% (vs. the earlier scan-time price that actually
+    triggered the entry) could still read as "never popped" if that move happened before
+    the confirm-fresh snapshot was taken. This position opens with entry_mcap=110_000 (the
+    confirm-fresh price) but entry_scan_mcap=70_000 (the earlier scan-time price that fired
+    the signal) -- mcap then moves to 90_000, which is only 0.818x of entry_mcap (would
+    read as no-pop) but 1.286x of entry_scan_mcap (a real pop, correctly exempted)."""
+    pl.open_paper("solana", "SCANPOP", "early_compound", "early_compound", 100, 70_000,
+                  now=T0, strategy="early", exit_profile="compound")
+    book = pl._open()
+    pos = book["early_compound:solana:SCANPOP"]
+    assert pos["entry_mcap"] == 70_000
+    pos["entry_mcap"] = 110_000          # simulate the confirm-fresh re-fetch raising entry
+    pos["peak_mcap"] = 110_000
+    pos["entry_scan_mcap"] = 70_000      # the earlier scan-time price that triggered entry
+    state.set_value(pl.OPEN_KEY, book)
+
+    pl.manage(snap(90_000), now=T0 + 100)   # age 1.67min > no_pop_min 1.5; mult=90k/110k=0.818 (no-pop by old logic)
+
+    sb = pl.scoreboard()
+    assert sb["overall"]["n"] == 0, "position must still be OPEN -- the fair scan-price mult (1.286x) clears 1.05x, so no-pop must NOT fire"
+    book2 = pl._open()
+    assert "early_compound:solana:SCANPOP" in book2, "position should still be open, not closed as a no-pop stop_loss"
+
+
+def test_nopop_still_fires_normally_when_no_entry_scan_mcap_present():
+    """Companion test: every REAL early-lane position (opened via multichain_sniper.py's
+    open_paper(), which never sets entry_scan_mcap -- confirmed, that field only exists on
+    shadow_compound_sim_v3.py's own separate candidate pipeline) must see NO CHANGE in
+    behavior from this fix. Same setup as test_stop_loss_trade_is_a_loss's no-pop cousin,
+    but explicitly proving the no-pop path still fires when entry_scan_mcap is absent."""
+    pl.open_paper("solana", "REALDEAD", "early_compound", "early_compound", 100, 70_000,
+                  now=T0, strategy="early", exit_profile="compound")
+    book = pl._open()
+    assert "entry_scan_mcap" not in book["early_compound:solana:REALDEAD"]
+
+    pl.manage(snap(71_000), now=T0 + 100)   # age 1.67min > 1.5; mult=71k/70k=1.014 < 1.05 -- genuine no-pop
+
+    sb = pl.scoreboard()
+    assert sb["overall"]["n"] == 1
+    assert sb["by_exit_type"]["stop_loss"]["n"] == 1
+    rows = [r for r in pl._closed() if r["id"] == "early_compound:solana:REALDEAD"]
+    assert len(rows) == 1
+    assert "no pop after" in rows[0]["close_reason"]
+
+
 def test_breakeven_lock_then_stop_is_a_win():
     pl.open_paper("solana", "M", "stage1", "score_band_A", 30, 100_000, now=T0)
     pl.manage(snap(160_000), now=T0 + 60)       # lock

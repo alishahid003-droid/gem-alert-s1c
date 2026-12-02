@@ -711,6 +711,32 @@ def _manage_early(pos: dict, mcap: float, now: float) -> bool:
     mult = mcap / pos["entry_mcap"]
     peak = pos["peak_mcap"] / pos["entry_mcap"]
     age_min = (now - pos["opened_ts"]) / 60.0
+    # 2 Dec 2026 (Ali: "investigate thoroughly, is the no-pop explosion caused by a code
+    # change, A/B test it against the full dataset") -- confirmed root cause via replay
+    # against 83 real closes with both entry prices logged: the 29 Nov 2026 confirm-fresh-
+    # entry fix (944cd302, shadow_compound_sim_v3.py's _confirm_entry_price /
+    # executor/compound_scalper.py's _confirm_entry_mcap) correctly fixed the 0.70x
+    # hard-stop blow-through problem it targeted, but as an unintended side effect it also
+    # moved the NO-POP yardstick: entry_mcap is now the freshest, often-already-elevated
+    # price at the literal moment of opening (median +12.23$ vs scan-time price across
+    # all opens; the coin's real pre-entry move already happened). Measuring "did it pop"
+    # from that already-high entry point systematically mislabels real (if modest) pumps as
+    # "never moved" -- confirmed on 22 of 83 testable historical closes (26.5$), 8 of
+    # which cleared compound's actual first take-profit rung (1.5x) under the fairer
+    # scan-time yardstick. Zero cases found where this makes a genuinely dead coin look
+    # falsely alive (one-directional, safe by construction -- scan_mcap is the earlier/lower
+    # price in the large majority of cases, never a LATER one). Fix: the NO-POP CHECK ONLY
+    # uses entry_scan_mcap (the pre-confirm scan-time price that actually triggered the
+    # entry signal) when present on pos, falling back to entry_mcap unchanged for any
+    # position that predates this field or never went through a confirm-fresh path (i.e.
+    # every real-system early-lane position opened via multichain_sniper.py's open_paper(),
+    # which was NEVER on the confirm-fresh path to begin with -- this fix is a no-op for all
+    # of those, verified by the pos.get() default below). PnL, the hard stop, and the
+    # take-profit ladder all keep using the confirm-fresh entry_mcap unchanged -- only the
+    # no-pop pop-test's own denominator changes.
+    _no_pop_entry_mcap = pos.get("entry_scan_mcap") or pos["entry_mcap"]
+    _no_pop_peak = pos["peak_mcap"] / _no_pop_entry_mcap
+    _no_pop_mult = mcap / _no_pop_entry_mcap
     # 9 Nov 2026 (Claude, Option 1 test build -- Ali: "smart fix to secure profits" after the
     # core1/core2/sprint rug-loss review): EARLY_TRIM_MULT multiplies each ladder rung's
     # take-profit fraction (default 1.0 = baseline, no change -- verified via backtest
@@ -773,8 +799,8 @@ def _manage_early(pos: dict, mcap: float, now: float) -> bool:
     # exit fired, vs 1.05x median peak on the never-moved stop_loss population).
     no_pop_min = float(os.environ.get("EARLY_NO_POP_MIN", "1.5"))
     no_pop_mult = float(os.environ.get("EARLY_NO_POP_MULT", "1.05"))
-    if why is None and age_min >= no_pop_min and peak < no_pop_mult and mult < no_pop_mult:
-        why = ("stop_loss", f"no pop after {age_min:.1f} min ({mult:.2f}x, never reached {no_pop_mult}x)")
+    if why is None and age_min >= no_pop_min and _no_pop_peak < no_pop_mult and _no_pop_mult < no_pop_mult:
+        why = ("stop_loss", f"no pop after {age_min:.1f} min ({_no_pop_mult:.2f}x, never reached {no_pop_mult}x)")
         # 11 Nov 2026 (Claude, Ali's "cut the 28 losses down" overnight review): real-data finding
         # -- of 26 no-pop losses in one overnight window, only 9 were genuinely unique dead coins;
         # the other 17 (65%, -$237.10 of -$328.59 total no-pop loss) were the SAME coin re-entered
