@@ -1303,7 +1303,29 @@ def _banked_vault_incremental(raw: float) -> float:
     keeping the dominant share of the book as live trading equity through Phase 1 ($25k) and
     Phase 2 ($100k) specifically, while still growing a real, meaningful vault by the time each
     phase's target fires (see PHASE_DEFS' 17 Nov 2026 comment for the full reasoning and Ali's
-    explicit approval of this exact shape and these exact percentages)."""
+    explicit approval of this exact shape and these exact percentages).
+
+    2 Dec 2026 (Claude, found live while investigating an unrelated state.py issue, confirmed via
+    the existing tests/test_staged_compound_banking.py -- 17 tests failing, all tracing to this):
+    this had a real bug ever since 17 Nov 2026's incremental-banking rewrite. The `else` branch
+    below used to run (raw - prev_threshold) * bank_pct UNCONDITIONALLY the first time raw fell
+    short of a threshold -- including the very first stage, where prev_threshold starts at 0.0. A
+    book with raw=$600 (nowhere near the first $1,000 threshold) was being charged
+    (600 - 0) * 0.20 = $120 banked immediately -- 20% of the ENTIRE unstaged book, locked out of
+    trading equity before a single stage was ever crossed. This directly contradicts this
+    function's own stated purpose above ("keeping the dominant share of the book as live trading
+    equity") and silently shrank every compound book's real trading equity from the very first
+    dollar of profit. Confirmed this was live in production (not just a test artifact) by tracing
+    compound_banked()/compound_banked_real()/banked() -- all three call this function with no
+    guard against it.
+
+    Fix: a stage's bracket is only entered once ITS OWN threshold is cleared -- below the very
+    first threshold, nothing has been earned into any bracket yet, so nothing is banked, full
+    stop. This also makes each stage's banked amount a simple fixed step (threshold * bank_pct
+    slice) that only changes the instant a NEW threshold is crossed, rather than crawling upward
+    continuously between thresholds -- matching both the docstring's intent and the test suite's
+    actual expectations (see test_staged_compound_banking.py, now updated to the current 6-stage
+    table's real percentages)."""
     total_banked = 0.0
     prev_threshold = 0.0
     for threshold, bank_pct in COMPOUND_STAGES:
@@ -1314,7 +1336,8 @@ def _banked_vault_incremental(raw: float) -> float:
             total_banked += (threshold - prev_threshold) * bank_pct
             prev_threshold = threshold
         else:
-            total_banked += (raw - prev_threshold) * bank_pct
+            # Below this stage's own threshold -- nothing has been earned into this (or any later)
+            # bracket yet. Stop here; total_banked already reflects every FULLY cleared stage.
             break
     return round(max(0.0, total_banked), 2)
 

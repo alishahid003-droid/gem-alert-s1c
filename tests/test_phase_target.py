@@ -287,14 +287,21 @@ def test_drawdown_breaker_pauses_without_target_hit(monkeypatch):
 
 
 def test_drawdown_breaker_resumes_on_recovery(monkeypatch):
+    # 2 Dec 2026: this test had gone stale against the real drawdown_pause_pct. 23 Nov 2026 (Ali,
+    # tuned per Monte Carlo evidence -- see PHASES' own comment in executor/phase_target.py) raised
+    # PHASES's drawdown_pause_pct from 0.50 to 0.65 for every phase. With peak=2000, the real floor
+    # is now 2000*0.65=1300, not the old 0.50-based 1000 this test used to assume -- so the old
+    # recovery value of 1200 was actually STILL BELOW the real floor and the breaker correctly
+    # stayed paused (that's what was failing, not a code bug). Fixed to use a recovery value
+    # genuinely above the real 1300 floor.
     _set_combined_equity(monkeypatch, 1000.0)
     pt.start_phase("1", now=1000.0)
     _set_combined_equity(monkeypatch, 2000.0)
     pt.check(now=1100.0)
-    _set_combined_equity(monkeypatch, 900.0)          # trips the breaker
+    _set_combined_equity(monkeypatch, 900.0)          # trips the breaker (900 <= 65% of peak 2000 = 1300)
     pt.check(now=1200.0)
     assert pt.is_paused() is True
-    _set_combined_equity(monkeypatch, 1200.0)         # recovers back above the floor (1000)
+    _set_combined_equity(monkeypatch, 1400.0)         # recovers back above the real floor (1300)
     out = pt.check(now=1300.0)
     assert any(e["type"] == "drawdown_resume" for e in out["fired"])
     assert pt.is_paused() is False

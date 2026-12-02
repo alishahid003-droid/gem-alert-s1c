@@ -73,9 +73,14 @@ def _clear_phase1_cascade_gate(now: float):
 
 
 def test_phase1_fires_first_light_banking_level_when_nowhere_near_25000():
+    # 2 Dec 2026: the old 80.0 figure baked in a real pre-existing bug in
+    # _banked_vault_incremental() (fixed same day -- see executor/books.py) that was banking a
+    # fraction of total_value even BELOW the first $1,000 threshold -- a $100 seed with zero
+    # profit was wrongly losing $20 (20% of $100) to the vault before any stage was ever crossed.
+    # Fixed: nothing is banked until a stage threshold actually clears, so $100 seed stays $100.
     now = time.time()
     combined = books._combined_equity_for_milestones((books.PHASE1_SOLO_BOOK,))
-    assert combined == 80.0  # compound's default seed alone, nowhere near $25,000
+    assert combined == 100.0  # compound's default seed alone, nowhere near $25,000
     # first phase-1 rung is 1,656.0 -- combined ($80) is well below it, so nothing fires yet
     result = books.check_milestone_ladder(now)
     assert result is None
@@ -84,12 +89,12 @@ def test_phase1_fires_first_light_banking_level_when_nowhere_near_25000():
 def test_phase1_light_ladder_fires_once_combined_clears_first_rung():
     now = time.time()
     _seed_closed_trade("compound", 2_500.0, now, "t1")   # seed $100 + $2,500 pnl, raw $2,600 ->
-    # _banked_vault_incremental($2,600) banks $600 (20% of the $1k->$5k slice doesn't apply yet;
-    # actually 20% of the $0->$1k slice ($200) + 20%? -- see docstring: computed via the real
-    # function, not by hand) leaving combined (trading) equity of exactly $2,000.0, which clears
-    # the first phase-1 rung ($1,656.0).
+    # _banked_vault_incremental($2,600): clears the $1,000 stage (fixed step 1000*0.20=200), does
+    # NOT clear the $5,000 stage, so banks exactly $200 (computed via the real, now-bug-fixed
+    # function, not by hand -- see executor/books.py's 2 Dec 2026 fix comment). Combined (trading)
+    # equity = 2,600 - 200 = $2,400.0, which clears the first phase-1 rung ($1,656.0).
     combined = books._combined_equity_for_milestones((books.PHASE1_SOLO_BOOK,))
-    assert combined == 2_000.0
+    assert combined == 2_400.0
     assert combined >= books.PHASE_DEFS[1]["ladder"][0][0]
 
     result = books.check_milestone_ladder(now)
@@ -97,7 +102,7 @@ def test_phase1_light_ladder_fires_once_combined_clears_first_rung():
     assert result["phase"] == 1
     assert result["level"] == books.PHASE_DEFS[1]["ladder"][0][0] == 1_656.0
     assert result["pct"] == books.PHASE_DEFS[1]["ladder"][0][1] == 0.10
-    assert result["banked_total"] == 200.0  # 10% of the $2,000 combined equity at fire
+    assert result["banked_total"] == 240.0  # 10% of the $2,400 combined equity at fire
     assert "event" not in result
 
 
@@ -153,18 +158,22 @@ def test_phase1_cashout_withdraws_vault_expense_and_reseeds_remainder_to_phase2(
 
     assert "vault" in fired
     vault = fired["vault"]
-    # Computed against the real function (not hand-calculated): with $40,000 pnl seeded into
-    # compound before any ladder/cashout math runs, compound's vault had banked $4,230.00 by the
-    # time Phase 1's cashout trigger fired.
-    assert vault["vault_before"] == 4_230.0
+    # 2 Dec 2026: recomputed against the real, now-bug-fixed _banked_vault_incremental() (see
+    # executor/books.py's 2 Dec 2026 fix comment -- the old 4,230.00 figure was computed against
+    # the pre-fix function, which wrongly banked partial progress inside brackets it hadn't
+    # actually cleared yet). With $40,000 pnl seeded into compound before any ladder/cashout math
+    # runs, compound's vault had banked a real $2,700.00 (stage1 $200 + stage2's own $1,000 slice
+    # + stage3's own $1,500 slice -- each stage's FIXED step, only for thresholds actually
+    # cleared) by the time Phase 1's cashout trigger fired.
+    assert vault["vault_before"] == 2_700.0
     assert vault["vault_expense_taken"] == 1_000.0  # Phase 1's own vault_expense_usd
-    assert vault["vault_remainder_reseeded"] == 3_230.0
+    assert vault["vault_remainder_reseeded"] == 1_700.0
     # Split 65/35 compound/sprint (PHASE_ENGINE_SPLIT), since phase 2 onward uses both books.
-    assert vault["reseeded_per_book"] == {"sprint": 1_130.5, "compound": 2_099.5}
+    assert vault["reseeded_per_book"] == {"sprint": 595.0, "compound": 1_105.0}
 
     # The reseed must actually have landed as deposited-in capital for the next phase's books.
-    assert books.deposited("sprint") == 1_130.5
-    assert books.deposited("compound") == 2_099.5
+    assert books.deposited("sprint") == 595.0
+    assert books.deposited("compound") == 1_105.0
 
 
 def test_phase1_cashout_never_fires_twice_and_switches_to_phase2():
@@ -208,8 +217,11 @@ def test_phase2_banks_lightly_toward_100000_after_phase1_cashout_and_vault_resee
             break
     assert r1["event"] == "phase1_cashout"
 
+    # 2 Dec 2026: recomputed against the real, now-bug-fixed banking function -- see
+    # executor/books.py's 2 Dec 2026 fix comment and this file's test_phase1_cashout_withdraws...
+    # test above for the corrected vault_before/reseeded numbers this combined figure builds on.
     combined = books._combined_equity_for_milestones(books.PHASE_ENGINE_BOOKS)
-    assert combined == 10_443.05
+    assert combined == 11_441.0
     assert combined >= books.PHASE_DEFS[2]["ladder"][0][0]
 
     r2 = books.check_milestone_ladder(now)
@@ -217,7 +229,7 @@ def test_phase2_banks_lightly_toward_100000_after_phase1_cashout_and_vault_resee
     assert r2["phase"] == 2
     assert r2["level"] == books.PHASE_DEFS[2]["ladder"][0][0] == 6_625.0
     assert r2["pct"] == books.PHASE_DEFS[2]["ladder"][0][1] == 0.10
-    assert r2["combined_equity_at_fire"] == 10_443.05
+    assert r2["combined_equity_at_fire"] == 11_441.0
 
 
 def test_full_3_phase_walk_fires_both_cashouts_in_order_and_reseeds_vault_each_time():
@@ -250,13 +262,16 @@ def test_full_3_phase_walk_fires_both_cashouts_in_order_and_reseeds_vault_each_t
     cashouts = [e for e in events if "event" in e]
     assert [e["event"] for e in cashouts] == ["phase1_cashout", "phase2_cashout"]
 
+    # 2 Dec 2026: recomputed against the real, now-bug-fixed banking function (see executor/
+    # books.py's 2 Dec 2026 fix comment) -- these vault figures cascade from the corrected
+    # vault_before numbers in test_phase1_cashout_withdraws... above.
     assert cashouts[0]["cashout_usd"] == 25_000.0 and cashouts[0]["reseed_left_usd"] == 0.0
     assert cashouts[0]["vault"]["vault_expense_taken"] == 1_000.0
-    assert cashouts[0]["vault"]["vault_remainder_reseeded"] == 3_230.0
+    assert cashouts[0]["vault"]["vault_remainder_reseeded"] == 1_700.0
 
     assert cashouts[1]["cashout_usd"] == 100_000.0 and cashouts[1]["reseed_left_usd"] == 0.0
     assert cashouts[1]["vault"]["vault_expense_taken"] == 2_000.0
-    assert cashouts[1]["vault"]["vault_remainder_reseeded"] == 18_521.94
+    assert cashouts[1]["vault"]["vault_remainder_reseeded"] == 5_200.0
 
     done = st.get_value(books.MILESTONE_LADDER_KEY)
     assert done["phase"] == 3
@@ -316,15 +331,16 @@ def test_old_fired_levels_from_previous_scheme_are_preserved_and_never_refire():
         "p1_422": {"ts": now - 70, "phase": 1, "level": 422.0, "pct": 0.1},
     })
     # combined equity well above all old levels but still under the new ladder's first rung
-    # (1,656.0): $100 seed + $2,500 pnl, incrementally banked down to $2,000.0 combined equity.
+    # (1,656.0): $100 seed + $2,500 pnl, banked down by the real (now-bug-fixed, see executor/
+    # books.py's 2 Dec 2026 fix comment) function to $2,400.0 combined equity.
     _seed_closed_trade("compound", 2_500.0, now, "t1")
     combined = books._combined_equity_for_milestones((books.PHASE1_SOLO_BOOK,))
-    assert combined == 2_000.0
+    assert combined == 2_400.0
     assert combined > 422.0
 
     r = books.check_milestone_ladder(now)
     # must NOT re-fire any old key -- must fire the next NEW unfired level instead (1656.0,
-    # since combined=$2,000 clears it)
+    # since combined=$2,400 clears it)
     assert r is not None
     assert r.get("level") not in (250.0, 144.0, 246.0, 422.0)
     assert r["level"] == 1_656.0

@@ -40,7 +40,20 @@ from typing import Dict, List, Tuple
 # way every other process in this repo already does, is the fix.
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    # 3 Dec 2026 (Claude, real bug confirmed live on Ali's Windows machine): load_dotenv()'s
+    # DEFAULT is override=False -- it never overwrites a variable already present in
+    # os.environ. Ali's real test run showed LOCAL_RUNNER_EARLY staying "true" even with
+    # .env correctly set to "false", and a direct repro confirmed this file's own code is
+    # correct on Linux -- the only remaining explanation is a persistent Windows-level
+    # environment variable (System/User env var, set via setx or the GUI at some point) for
+    # LOCAL_RUNNER_EARLY that every new process, including this one, inherits BEFORE this
+    # file's load_dotenv() call ever runs. Without override=True, that stale OS-level value
+    # always wins over whatever .env currently says -- making .env's setting a silent no-op,
+    # exactly the same failure mode as the original 1 Nov 2026 bug this load_dotenv() call
+    # was added to fix, just one layer deeper. override=True makes the local .env file --
+    # the thing Ali actually edits when he wants to change this -- the one source of truth,
+    # same as it should be for a config file meant to be the live control switch.
+    load_dotenv(override=True)
 except Exception:
     pass
 

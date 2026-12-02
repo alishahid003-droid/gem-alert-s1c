@@ -7,6 +7,29 @@ import multichain_sniper as m
 def _iso(monkeypatch, tmp_path):
     monkeypatch.setattr(state, "LOCAL_STATE_FILE", str(tmp_path / "s.json"), raising=False)
     monkeypatch.setattr(m, "evm_safe", lambda c, a: (True, "scanned ok"))
+    # 3 Dec 2026 (Claude, real bug found on Ali's real machine: 7 tests intermittently failing
+    # with "dead on arrival: pool not priceable on DexScreener pre-entry"): m.act() on
+    # robinhood_chain/base makes a REAL network call to layers.layer14_revival.
+    # fetch_dexscreener_batch as its 9 Nov 2026 dead-on-arrival precheck (see multichain_sniper.py
+    # ~line 627) -- a genuine, deliberate safety check for PRODUCTION use, but every test in this
+    # file that calls act() on these two chains uses a synthetic, non-existent address (0xabc,
+    # 0xrhsprint, 0xrhlow, 0xrhcrefuse, etc.), so this precheck's real DexScreener lookup for a
+    # fake coin was genuinely non-deterministic test behavior: on a sandbox with no route to
+    # DexScreener at all it fails OPEN (the code's own "fail open on infra errors" rule) and the
+    # test passes; on Ali's real machine with real internet, DexScreener actually answers for the
+    # fake address and correctly (and honestly) says it's not a real, priceable pool, so the
+    # precheck correctly refuses it -- which then fails the TEST, because the test never meant to
+    # exercise this precheck at all, just the logic after it. This is a test-isolation gap, not a
+    # trading-logic bug: the real precheck itself is correct and stays completely unchanged in
+    # production. Mocking it here so every test in this file gets a deterministic "yes, priceable"
+    # answer by default, matching what a real, live pool would look like -- any test that
+    # specifically wants to exercise the dead-on-arrival REFUSAL path can still override this via
+    # monkeypatch in its own body.
+    import layers.layer14_revival as _l14r
+    monkeypatch.setattr(
+        _l14r, "fetch_dexscreener_batch",
+        lambda chain, addrs: {a: {"marketCap": 40_000.0} for a in addrs},
+    )
 
 
 def _pool(addr="0xabc", created_ago=300, now=10_000.0, **kw):
@@ -215,8 +238,37 @@ def test_stonkfun_blocked_by_default_solana_gate(monkeypatch):
     assert d and d["src"] == "stonkfun"
 
 
-def test_act_opens_paper_positions_on_non_solana_chain():
+def test_act_opens_paper_positions_on_non_solana_chain(monkeypatch, tmp_path):
+    # 2 Dec 2026 (Claude, real bug found while chasing Ali's "15 fixes" list): this test calls
+    # m.act(), which writes/reads real paper positions through paper_ledger/books -- but it never
+    # isolated state.LOCAL_STATE_FILE like every other act()-calling test in this file does. That
+    # meant it was silently reading and writing Ali's REAL on-disk .gem_alert_state.json (whatever
+    # real bust/pause/live-armed state happened to be in it at the moment the suite ran), making
+    # its pass/fail outcome depend on real trading history instead of a clean, isolated starting
+    # point -- a genuine test-isolation bug, not a flaky one, and a real (if small) risk of a test
+    # run nudging real production state. Isolated the same way the rest of this file already does.
+    import executor.paper_ledger as pl
+    monkeypatch.setattr(pl.state, "LOCAL_STATE_FILE", str(tmp_path / "pl.json"), raising=False)
+    # 2 Dec 2026 (Claude): with LOCAL_STATE_FILE now a genuinely fresh/empty file (the isolation
+    # fix just above), this test tripped a SECOND, separate real-vs-paper issue: Ali's real .env
+    # has LIVE_BOOKS=compound (a deliberate 13-14 Nov 2026 change -- compound is now a genuinely
+    # live, real-capital-gated book, see executor/books.py's can_open() comments). This test is
+    # about the plain PAPER act()-opens-a-position path for a non-solana chain, not about
+    # compound's real-capital gate, so it explicitly forces LIVE_BOOKS off here -- same as every
+    # other test in this file that needs a specific env knob pinned rather than left to whatever
+    # dashboard.py's load_dotenv() happened to leak into this process first.
+    monkeypatch.delenv("LIVE_BOOKS", raising=False)
     sc, later, t2 = _base_pool()
+    # 2 Dec 2026 (Claude): Scanner.evaluate() above does a LAZY `import worker_early_watch` on
+    # its first call in this process -- and worker_early_watch.py has its own module-level
+    # load_dotenv() call (same leak class tests/conftest.py's _clean_book_env_overrides already
+    # documents for dashboard.py). The first time ANYTHING in this test process imports
+    # worker_early_watch (which can happen right here, mid-test, if no earlier-collected file
+    # happened to import it first), that load_dotenv() call re-sets LIVE_BOOKS from Ali's real
+    # .env -- AFTER the delenv above already ran, so that delenv's protection doesn't cover it.
+    # Re-clearing here, after the lazy import has had its one chance to fire, closes the gap for
+    # real instead of depending on which other test files happen to collect/run first.
+    monkeypatch.delenv("LIVE_BOOKS", raising=False)
     d = sc.evaluate(later, t2)
     r = m.act(d, t2)
     assert r.get("opened"), r

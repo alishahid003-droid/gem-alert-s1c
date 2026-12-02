@@ -20,6 +20,19 @@ class _FakeResponse:
         self.url = "https://example.test/x"
         self.text = "{}"
         self.ok = ok if ok is not None else (200 <= status_code < 400)
+        # 2 Dec 2026 (Claude, real incident -- Ali hit
+        # "AttributeError: '_FakeResponse' object has no attribute 'content'"
+        # running the full suite): utils/http.py was patched Nov 24 2026 (the
+        # real 6.2-hour-hang fix -- see that module's own comment near
+        # _request_with_429_retry) to force-read resp.content inside the SAME
+        # try/except as the request itself, so a stream that stalls or
+        # truncates mid-body is caught by that function's own retry/except
+        # logic instead of surfacing several frames away inside .json().
+        # This fake Response predates that fix (it was last touched Sept 30
+        # 2026) and never had a .content attribute at all -- a real
+        # requests.Response always does, so this just brings the fake back
+        # in line with the real shape it stands in for.
+        self.content = self.text.encode("utf-8") if isinstance(self.text, str) else (self.text or b"")
 
     def json(self):
         return self._json_body

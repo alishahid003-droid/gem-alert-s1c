@@ -58,6 +58,45 @@ def has_stage(chain: str, token: str, stage: str) -> bool:
     return bool(pos and stage in pos.get("stages", {}))
 
 
+def record_pool_key(chain: str, token: str, pool_key: dict, pool_id: Optional[str] = None,
+                     block: Optional[int] = None) -> None:
+    """2 Dec 2026 (Claude, real incident -- Ali, real $2 execution-timing test hung
+    10+ minutes inside find_v4_pool()'s backward block scan on robinhood_chain):
+    a v4 PoolKey (currency0, currency1, fee, tickSpacing, hooks) is IMMUTABLE once
+    a pool is created -- it never changes for the life of that token. Every sell
+    was re-discovering it from scratch via the same slow backward eth_getLogs scan
+    the buy just used seconds earlier, paying that cost (which can run to several
+    real minutes if the token's pool isn't in the very first chunk) a SECOND time
+    on every single exit, for information already known and unchanging since the
+    buy. This is the single most important gap closed by this fix: a position
+    whose pool briefly isn't found fast enough, or whose exit attempt lands when
+    the RPC is slow, could not be sold at all that cycle (execute_sell returns
+    ExecutionResult(False, ...) outright on a find_v4_pool miss, no retry) --
+    exactly the failure mode that can leave a real position stuck through a rug.
+    Called once, right after a successful buy, from execute_buy_robinhood_chain.
+    No-ops silently if the position doesn't exist yet (defensive only -- the real
+    caller always calls this after record_stage_entry/record_fill on the same
+    position)."""
+    pos = get_position(chain, token)
+    if not pos:
+        return
+    pos["pool_key"] = pool_key
+    if pool_id is not None:
+        pos["pool_id"] = pool_id
+    if block is not None:
+        pos["pool_found_at_block"] = block
+    state.set_value(_key(chain, token), pos)
+
+
+def get_cached_pool_key(chain: str, token: str) -> Optional[dict]:
+    """Returns the pool_key cached by record_pool_key(), or None if this
+    position has none (e.g. opened before this fix existed, or the pool_key
+    was never successfully recorded) -- callers MUST fall back to a fresh
+    find_v4_pool() call in that case, never guess or skip the sell."""
+    pos = get_position(chain, token)
+    return (pos or {}).get("pool_key")
+
+
 def record_fill(chain: str, token: str, amount_tokens: Optional[float], tx_signature: Optional[str] = None):
     """Adds a REAL, on-chain-confirmed token quantity to the position's
     running total -- called once per successful buy, with

@@ -1,6 +1,7 @@
 import json
 import multiprocessing as mp
 import os
+import sys
 import time
 
 import pytest
@@ -25,7 +26,20 @@ def _writer(path, prefix, n):
 
 def test_many_processes_lose_no_keys(monkeypatch, tmp_path):
     f = _use(monkeypatch, tmp_path)
-    ctx = mp.get_context("fork")
+    # 2 Dec 2026 (Claude, real incident -- Ali hit "ValueError: cannot find
+    # context for 'fork'" running the full suite on his real Windows machine):
+    # "fork" is POSIX-only and genuinely does not exist as a start method on
+    # Windows at all (mp.get_all_start_methods() there is just ["spawn"]).
+    # This test's own target (_writer) is a real module-level function in
+    # this file, so it's importable/picklable and works correctly under
+    # "spawn" too (verified) -- picking the best available context instead
+    # of hardcoding "fork" tests the exact same real behavior (multiple
+    # real OS processes writing to the same local-JSON state file without
+    # losing or overwriting each other's keys) on every platform, including
+    # Ali's real Windows deployment machine, which is the one that actually
+    # matters here.
+    preferred = "fork" if "fork" in mp.get_all_start_methods() else "spawn"
+    ctx = mp.get_context(preferred)
     procs = [ctx.Process(target=_writer, args=(f, f"p{k}", 25)) for k in range(4)]
     [p.start() for p in procs]
     [p.join(60) for p in procs]
@@ -121,7 +135,18 @@ def test_local_runner_loads_dotenv_at_import(tmp_path):
     )
     (tmp_path / "check.py").write_text(script)
     clean_env = {k: v for k, v in os.environ.items() if k != "LOCAL_RUNNER_EARLY"}
-    result = subprocess.run(["python3", "check.py"], cwd=str(tmp_path),
+        # 3 Dec 2026 (Claude, real bug found on Ali's real Windows machine): this used to
+    # hardcode the string "python3" -- on Ali's machine that resolves to a COMPLETELY
+    # separate Python 3.14 install with no python-dotenv installed at all (pytest itself
+    # runs on Python 3.11.9, which DOES have it), so the subprocess's own `from dotenv
+    # import load_dotenv` raised ImportError, got silently swallowed by local_runner.py's
+    # own try/except around that import (by design, so a machine with no dotenv installed
+    # degrades gracefully instead of crashing), and .env was never loaded at all -- nothing
+    # to do with override=True being wrong, purely this test launching the wrong interpreter.
+    # sys.executable is always the SAME interpreter already running this test (and dotenv,
+    # since pytest itself needed it to collect this file), so this can never again silently
+    # pick up a different, unrelated Python install.
+    result = subprocess.run([sys.executable, "check.py"], cwd=str(tmp_path),
                             capture_output=True, text=True, timeout=30, env=clean_env)
     assert "EARLY_ENABLED=False" in result.stdout, (
         f"local_runner.py did not pick up LOCAL_RUNNER_EARLY=false from .env -- "
@@ -150,7 +175,18 @@ def test_local_runner_defaults_early_enabled_true_without_env_override(tmp_path)
     )
     (tmp_path / "check.py").write_text(script)
     clean_env = {k: v for k, v in os.environ.items() if k != "LOCAL_RUNNER_EARLY"}
-    result = subprocess.run(["python3", "check.py"], cwd=str(tmp_path),
+        # 3 Dec 2026 (Claude, real bug found on Ali's real Windows machine): this used to
+    # hardcode the string "python3" -- on Ali's machine that resolves to a COMPLETELY
+    # separate Python 3.14 install with no python-dotenv installed at all (pytest itself
+    # runs on Python 3.11.9, which DOES have it), so the subprocess's own `from dotenv
+    # import load_dotenv` raised ImportError, got silently swallowed by local_runner.py's
+    # own try/except around that import (by design, so a machine with no dotenv installed
+    # degrades gracefully instead of crashing), and .env was never loaded at all -- nothing
+    # to do with override=True being wrong, purely this test launching the wrong interpreter.
+    # sys.executable is always the SAME interpreter already running this test (and dotenv,
+    # since pytest itself needed it to collect this file), so this can never again silently
+    # pick up a different, unrelated Python install.
+    result = subprocess.run([sys.executable, "check.py"], cwd=str(tmp_path),
                             capture_output=True, text=True, timeout=30, env=clean_env)
     assert "EARLY_ENABLED=True" in result.stdout, (
         f"stdout={result.stdout!r} stderr={result.stderr!r}")

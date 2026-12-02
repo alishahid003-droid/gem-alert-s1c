@@ -48,6 +48,53 @@ def _clean_state_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_probation_sizing_env():
+    """2 Dec 2026 (Claude, same real incident as _cold_state_file()/_reset_cold_migration_flag()
+    above): executor/paper_ledger.py's PROBATION_SIZING_ENABLED used to be a module-level
+    constant frozen at import time from os.environ. Whichever test file's import chain happened
+    to trigger dashboard.py's load_dotenv() (which leaks Ali's real .env, where
+    PROBATION_SIZING_ENABLED=true, into os.environ for the rest of the pytest PROCESS -- see this
+    file's own module docstring above) BEFORE paper_ledger.py was first imported in that process
+    decided, for every test afterward, whether every robinhood_chain/base paper position opened
+    in the whole rest of the suite silently got its usd halved by probation_sizing's
+    PROBATION_INITIAL_FRACTION. Fixed at the source (paper_ledger.py now reads this live, every
+    call, via _probation_sizing_enabled()) -- this fixture is this constant's equivalent of the
+    CONFIG/EXECUTOR_CONFIG reset above: it guarantees every test starts from the same safe "off"
+    default regardless of what any earlier test's imports left in os.environ, same as Ali's real
+    .env default would be if PROBATION_SIZING_ENABLED were simply unset. A test that wants to
+    exercise the True path sets it back itself via monkeypatch.setenv, same as always."""
+    import os as _os
+    _prev = _os.environ.get("PROBATION_SIZING_ENABLED")
+    _os.environ["PROBATION_SIZING_ENABLED"] = "false"
+    yield
+    if _prev is None:
+        _os.environ.pop("PROBATION_SIZING_ENABLED", None)
+    else:
+        _os.environ["PROBATION_SIZING_ENABLED"] = _prev
+
+
+@pytest.fixture(autouse=True)
+def _reset_cold_migration_flag():
+    """2 Dec 2026 (Claude, same real incident as _cold_state_file() in
+    state.py -- see that function's own comment): _migrate_cold_keys_once()
+    only ever runs once per PROCESS, guarded by the module-level
+    _COLD_MIGRATION_DONE flag. Correct and harmless for a real deployment
+    (one real process, migration genuinely only needs to happen once) but
+    wrong for a test suite where many tests each point LOCAL_STATE_FILE at
+    their own fresh, empty tmp_path file and expect migration's own
+    first-run behavior to apply to THEM too, not just whichever test
+    happened to run first in the whole pytest process. Resetting this flag
+    before every test (COLD_STATE_FILE itself is also now resolved live
+    from the current LOCAL_STATE_FILE, so this pairs with that fix) makes
+    every test see a consistent, correct first-run migration check against
+    its own isolated files."""
+    import state as _state
+    _state._COLD_MIGRATION_DONE = False
+    yield
+    _state._COLD_MIGRATION_DONE = False
+
+
+@pytest.fixture(autouse=True)
 def _clean_shared_singletons(monkeypatch):
     monkeypatch.setattr(CONFIG, "upstash_redis_rest_url", None)
     monkeypatch.setattr(CONFIG, "upstash_redis_rest_token", None)

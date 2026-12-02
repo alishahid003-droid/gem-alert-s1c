@@ -149,7 +149,30 @@ def _mask(url: str) -> str:
     return url
 
 
-def rpc_call(chain: str, method: str, params: list, timeout: int = 15) -> dict:
+# 2 Dec 2026 (Claude, real incident -- Ali's $2 real execution-timing test hung
+# 10+ minutes on robinhood_chain's eth_getLogs during find_v4_pool()'s scan;
+# diagnosed via probe_timeout_enforcement.py run on Ali's real machine straight
+# after: that probe's own eth_blockNumber call took 11.19s and still succeeded
+# (ok=True) -- nowhere near rpc_call()'s 15s default, so it would NEVER trigger
+# failover to the second (Nodeflare) endpoint already in this chain's pool.
+# Confirmed via the SAME probe that utils/http.py's timeout/retry machinery is
+# correctly wired and enforced (a direct 3s-timeout call respected that bound
+# exactly, completing in 0.60s) -- there is no bug in the timeout code itself.
+# The real gap: robinhood_chain has only ONE primary endpoint with real-world
+# rate-limiting and no SLA (see RPC_ENDPOINT_POOLS' own docstring above), so a
+# slow-but-succeeding call just silently eats most of the 15s budget on the
+# primary before a genuine failure could ever hand off to Nodeflare. Lowering
+# the default specifically for this chain means a slow primary gets cut off
+# and failed over roughly twice as fast, while still leaving generous headroom
+# above the real healthy-case latency confirmed live today (0.60s-1.36s for a
+# plain eth_getLogs/eth_blockNumber call, 11.19s being the one observed outlier
+# that still succeeded). Scoped to robinhood_chain ONLY -- Solana/BSC/Base keep
+# their existing 15s default unchanged, since nothing here showed a problem on
+# those chains.
+_ROBINHOOD_CHAIN_TIMEOUT_S = 7
+
+
+def rpc_call(chain: str, method: str, params: list, timeout: Optional[int] = None) -> dict:
     """Tries every non-cooling-down endpoint in RPC_ENDPOINT_POOLS[chain],
     in order, until one returns a usable JSON-RPC response.
 
@@ -159,6 +182,12 @@ def rpc_call(chain: str, method: str, params: list, timeout: int = 15) -> dict:
     (non-rate-limit) RPC error. Callers MUST treat a False result as "skip
     this attempt, try again next cycle" -- this function never raises for a
     reachable-but-failing endpoint.
+
+    timeout: per-call timeout in seconds, passed through to utils.http's
+    post_json(). If omitted (None), defaults to 15s for every chain EXCEPT
+    robinhood_chain, which defaults to _ROBINHOOD_CHAIN_TIMEOUT_S (7s) -- see
+    that constant's own comment above for why. Any caller that passes an
+    explicit timeout value keeps that value unchanged, for every chain.
 
     UPDATED Sept 30 2026: a genuine network-level failure (utils.http's
     ApiUnreachable -- DNS/timeout/connection-refused) on ONE endpoint is
@@ -173,6 +202,8 @@ def rpc_call(chain: str, method: str, params: list, timeout: int = 15) -> dict:
     list's per-entry "error" field shows which ones were network failures
     vs. ordinary bad responses.
     """
+    if timeout is None:
+        timeout = _ROBINHOOD_CHAIN_TIMEOUT_S if chain == "robinhood_chain" else 15
     pool = list(RPC_ENDPOINT_POOLS.get(chain, []))
     if chain == "solana":
         # Oct 15 2026: the pool only had 3 free public RPCs, which rate-limit getTransaction polling (wallet watch
@@ -228,4 +259,82 @@ def rpc_call(chain: str, method: str, params: list, timeout: int = 15) -> dict:
             # the rest of the pool for nothing
             return {"ok": False, "reason": f"rpc error from {_mask(url)}: {err}", "tried": tried}
         return {"ok": True, "result": body.get("result"), "endpoint_used": _mask(url)}
+    return {"ok": False, "reason": f"all pool endpoints for '{chain}' failed or rate-limited", "tried": tried}
+
+
+def rpc_batch_call(chain: str, calls: list, timeout: Optional[int] = None) -> dict:
+    """2 Dec 2026 (Claude, speed optimization -- Ali confirmed via
+    probe_rpc_batching.py on his real machine that robinhood_chain's real
+    endpoint DOES support JSON-RPC batch requests, and that batching is
+    genuinely faster there: two separate eth_blockNumber/eth_gasPrice calls
+    took 1.53s total, one batched call with both took 0.25s -- about 6x
+    faster for this exact pair of independent reads).
+
+    calls: a list of (method, params) tuples, e.g.
+        [("eth_getTransactionCount", [addr, "pending"]), ("eth_gasPrice", [])]
+
+    Sends ALL of them as ONE JSON array POST to a single endpoint (same pool
+    + failover + cooldown logic as rpc_call -- if the endpoint fails or
+    rate-limits, the WHOLE batch fails over to the next endpoint together,
+    since a JSON-RPC batch is answered by whichever single endpoint receives
+    it). Returns {"ok": True, "results": [...]} where results[i] is
+    {"ok": True, "result": ...} or {"ok": False, "reason": ...} for calls[i],
+    in the SAME ORDER as `calls` (matched back up by each request's own
+    "id", not by response array position -- some servers don't preserve
+    order) -- or {"ok": False, "reason": ..., "tried": [...]} if every
+    endpoint failed, exactly like rpc_call's own failure shape.
+
+    This is a NEW, separate function -- rpc_call() itself and every one of
+    its existing callers are completely unchanged. Only call sites that are
+    deliberately rewritten to use this (nonce + gas price, so far) are
+    affected at all.
+    """
+    if timeout is None:
+        timeout = _ROBINHOOD_CHAIN_TIMEOUT_S if chain == "robinhood_chain" else 15
+    pool = list(RPC_ENDPOINT_POOLS.get(chain, []))
+    if chain == "solana":
+        own = (os.environ.get("SOLANA_RPC_URL") or "").strip()
+        if own.startswith("http") and "helius" in own and own not in pool:
+            pool.insert(0, own)
+    if not pool:
+        return {"ok": False, "reason": f"no RPC endpoints configured for chain '{chain}'", "tried": []}
+
+    payload = [{"jsonrpc": "2.0", "id": i, "method": method, "params": params}
+               for i, (method, params) in enumerate(calls)]
+    tried = []
+    endpoints = [u for u in pool if not _is_cooling_down(chain, u)]
+    if not endpoints:
+        endpoints = list(pool)
+    for url in endpoints:
+        try:
+            resp = post_json(url, json=payload, timeout=timeout)
+        except ApiUnreachable as e:
+            _mark_failed(chain, url)
+            tried.append({"url": _mask(url), "status_code": None, "error": f"ApiUnreachable: {str(e).replace(url, _mask(url))[:120]}"})
+            continue
+        tried.append({"url": _mask(url), "status_code": resp.get("status_code")})
+        if not resp.get("ok"):
+            _mark_failed(chain, url)
+            continue
+        body = resp.get("json")
+        if not isinstance(body, list) or len(body) != len(calls):
+            # not a clean batch response (could be a single error object, or
+            # a malformed/partial array) -- treat like any other bad
+            # response and fail over to the next endpoint
+            _mark_failed(chain, url)
+            continue
+        by_id = {}
+        for item in body:
+            if isinstance(item, dict) and "id" in item:
+                by_id[item["id"]] = item
+        results = []
+        for i in range(len(calls)):
+            item = by_id.get(i)
+            if item is None:
+                results.append({"ok": False, "reason": f"no response for call index {i} in batch"})
+            elif "error" in item:
+                results.append({"ok": False, "reason": f"rpc error: {item['error']}"})
+            else:
+                results.append({"ok": True, "result": item.get("result")})
+        return {"ok": True, "results": results, "endpoint_used": _mask(url)}
     return {"ok": False, "reason": f"all pool endpoints for '{chain}' failed or rate-limited", "tried": tried}

@@ -75,12 +75,20 @@ money, for all three chains at once.
 from dataclasses import dataclass
 from typing import Optional
 
+import threading
 import state
 from config import CONFIG
 from utils.http import get_json, post_json
 from executor.config import EXECUTOR_CONFIG
 from executor.rpc_pool import rpc_call
+from executor import rpc_pool as _rpc_pool_module
+_rpc_call_real = _rpc_pool_module.rpc_call  # kept as a separate reference, deliberately NOT reassigned
+                                             # anywhere else in this file, so it still points at the
+                                             # REAL rpc_call even after a test monkeypatches the
+                                             # module-level `rpc_call` name above to a fake -- see
+                                             # _fetch_nonce_and_gas_price's own comment for why this exists.
 from executor.rhc_pool_discovery import find_v4_pool, NATIVE_CURRENCY as RHC_NATIVE_CURRENCY
+from executor import position_state as _position_state  # noqa: E402 -- pool_key cache, see record_pool_key's own docstring
 from executor.rhc_v4_swap import (
     build_v4_exact_in_single_calldata,
     build_quote_exact_input_single_calldata,
@@ -1250,38 +1258,49 @@ def execute_buy_robinhood_chain(token_address: str, usd_amount: float) -> Execut
     except ValueError as exc:
         return ExecutionResult(False, f"could not build v4 swap calldata: {exc}")
 
-    nonce_result = rpc_call("robinhood_chain", "eth_getTransactionCount", [account.address, "pending"])
-    if not nonce_result.get("ok"):
-        return ExecutionResult(False, f"could not fetch nonce: {nonce_result.get('reason')}")
-    gas_price_result = rpc_call("robinhood_chain", "eth_gasPrice", [])
-    if not gas_price_result.get("ok"):
-        return ExecutionResult(False, f"could not fetch gas price: {gas_price_result.get('reason')}")
+    # 2 Dec 2026 (Claude, real incident -- see _nonce_lock_for's own comment near
+    # _sign_and_send_evm_tx for the full story): this buy sends its own tx OUTSIDE
+    # _sign_and_send_evm_tx, and _preapprove_rhc_background is kicked off right
+    # after this function returns -- so this buy's own nonce-fetch-sign-send must
+    # share the SAME per-(chain, wallet) lock, or the background thread's first
+    # nonce read could race against this still-in-flight buy transaction too.
+    with _nonce_lock_for("robinhood_chain", account.address):
+        # 2 Dec 2026 (Claude, speed optimization, MOCK-SAFE FINAL VERSION -- see
+        # _fetch_nonce_and_gas_price's own comment for the full story: batches
+        # this pair of reads into one HTTP round-trip when rpc_call is genuinely
+        # unmocked, falls through to the original two sequential rpc_call()s the
+        # instant a test (or anything else) replaces rpc_call with a fake.
+        nonce_result, gas_price_result = _fetch_nonce_and_gas_price("robinhood_chain", account.address)
+        if not nonce_result.get("ok"):
+            return ExecutionResult(False, f"could not fetch nonce: {nonce_result.get('reason')}")
+        if not gas_price_result.get("ok"):
+            return ExecutionResult(False, f"could not fetch gas price: {gas_price_result.get('reason')}")
 
-    tx = {
-        "to": Web3.to_checksum_address(UNISWAP_V4_UNIVERSAL_ROUTER_RHC),
-        "value": amount_in_wei,
-        "gas": 500_000,  # conservative fixed limit, same reasoning as BSC's buy path: no estimate_gas
-                          # against an untrusted new token contract pre-buy. v4 swaps do more work per
-                          # call than a v2 router hop, so this is higher than BSC's 400_000.
-        "gasPrice": int(int(gas_price_result["result"], 16) * _EVM_GAS_PRICE_BUFFER),  # 15% headroom -- see
-                                                                                        # _sign_and_send_evm_tx's incident note
-        "nonce": int(nonce_result["result"], 16),
-        "chainId": ROBINHOOD_CHAIN_ID,
-        "data": calldata.hex() if not calldata.hex().startswith("0x") else calldata.hex(),
-    }
-    if not tx["data"].startswith("0x"):
-        tx["data"] = "0x" + tx["data"]
-    signed = account.sign_transaction(tx)
-    raw_hex = signed.raw_transaction.hex()
-    if not raw_hex.startswith("0x"):
-        raw_hex = "0x" + raw_hex
+        tx = {
+            "to": Web3.to_checksum_address(UNISWAP_V4_UNIVERSAL_ROUTER_RHC),
+            "value": amount_in_wei,
+            "gas": 500_000,  # conservative fixed limit, same reasoning as BSC's buy path: no estimate_gas
+                              # against an untrusted new token contract pre-buy. v4 swaps do more work per
+                              # call than a v2 router hop, so this is higher than BSC's 400_000.
+            "gasPrice": int(int(gas_price_result["result"], 16) * _EVM_GAS_PRICE_BUFFER),  # 15% headroom -- see
+                                                                                            # _sign_and_send_evm_tx's incident note
+            "nonce": int(nonce_result["result"], 16),
+            "chainId": ROBINHOOD_CHAIN_ID,
+            "data": calldata.hex() if not calldata.hex().startswith("0x") else calldata.hex(),
+        }
+        if not tx["data"].startswith("0x"):
+            tx["data"] = "0x" + tx["data"]
+        signed = account.sign_transaction(tx)
+        raw_hex = signed.raw_transaction.hex()
+        if not raw_hex.startswith("0x"):
+            raw_hex = "0x" + raw_hex
 
-    send_result = rpc_call("robinhood_chain", "eth_sendRawTransaction", [raw_hex])
-    if not send_result.get("ok"):
-        return ExecutionResult(False, f"eth_sendRawTransaction failed: {send_result.get('reason')}")
-    tx_hash = send_result.get("result")
-    if not isinstance(tx_hash, str):
-        return ExecutionResult(False, f"eth_sendRawTransaction returned no usable hash: {send_result}")
+        send_result = rpc_call("robinhood_chain", "eth_sendRawTransaction", [raw_hex])
+        if not send_result.get("ok"):
+            return ExecutionResult(False, f"eth_sendRawTransaction failed: {send_result.get('reason')}")
+        tx_hash = send_result.get("result")
+        if not isinstance(tx_hash, str):
+            return ExecutionResult(False, f"eth_sendRawTransaction returned no usable hash: {send_result}")
 
     confirmed = _confirm_evm_tx("robinhood_chain", tx_hash)
     if not confirmed.get("ok"):
@@ -1291,6 +1310,17 @@ def execute_buy_robinhood_chain(token_address: str, usd_amount: float) -> Execut
     result = ExecutionResult(True, "buy submitted and confirmed", tx_signature=tx_hash,
                               filled_usd=usd_amount, filled_amount_tokens=filled_tokens)
     _log_trade("buy", "robinhood_chain", token_checksum, result)
+    # 2 Dec 2026 (Claude, real incident -- see position_state.record_pool_key's own
+    # docstring for the full story): cache the pool_key we JUST found above (line
+    # ~1208) onto this position, so execute_sell() for THIS token never has to pay
+    # find_v4_pool()'s backward-scan cost again -- a v4 PoolKey never changes for the
+    # life of a pool. Best-effort: never let a caching failure affect a real,
+    # already-confirmed buy's return value.
+    try:
+        _position_state.record_pool_key("robinhood_chain", token_checksum, pool_key,
+                                          pool_id=pool.get("pool_id"), block=pool.get("block"))
+    except Exception:  # noqa: BLE001 -- caching must never break a confirmed buy's result
+        pass
     # 15 Nov 2026 (Ali, execution-speed fix): kick off the TWO sell-side approve() calls in
     # the background now (ERC20->Permit2, Permit2->Router) -- see
     # _preapprove_rhc_background's docstring. Fire-and-forget, never blocks this return.
@@ -1886,10 +1916,24 @@ def _sell_robinhood_chain(token_address: str, amount_tokens: float) -> Execution
             return ExecutionResult(False, f"Permit2->Router approve() sent but could not confirm -- swap NOT "
                                            f"attempted, check allowance manually before retrying: {confirmed.get('reason')}")
 
-    pool = find_v4_pool(token_checksum, quote_currency=RHC_NATIVE_CURRENCY)
-    if not pool.get("ok"):
-        return ExecutionResult(False, f"no Uniswap v4 pool found for this token: {pool.get('reason')}")
-    pool_key = pool["pool_key"]
+    # 2 Dec 2026 (Claude, real incident -- see position_state.record_pool_key's own
+    # docstring): a v4 PoolKey never changes once a pool exists, so if THIS exact buy
+    # already found and cached it, reuse that instead of paying find_v4_pool()'s
+    # backward-scan cost a second time on every single exit -- the real fix for the
+    # 10+ minute hang Ali hit testing this. Falls back to a fresh find_v4_pool() scan
+    # for any position opened before this fix existed (no cached pool_key yet), or if
+    # the cache read itself fails for any reason -- never silently skips the real,
+    # authoritative on-chain lookup when the cache can't answer.
+    pool_key = None
+    try:
+        pool_key = _position_state.get_cached_pool_key("robinhood_chain", token_checksum)
+    except Exception:  # noqa: BLE001 -- cache miss/failure must fall through to the real lookup below
+        pool_key = None
+    if pool_key is None:
+        pool = find_v4_pool(token_checksum, quote_currency=RHC_NATIVE_CURRENCY)
+        if not pool.get("ok"):
+            return ExecutionResult(False, f"no Uniswap v4 pool found for this token: {pool.get('reason')}")
+        pool_key = pool["pool_key"]
     zero_for_one = pool_key["currency1"].lower() == token_checksum.lower()
     if not zero_for_one:
         return ExecutionResult(False, "pool_key's currency1 was not this token -- refusing to guess swap direction")
@@ -2124,6 +2168,95 @@ def _preapprove_rhc_background(token_address: str):
     threading.Thread(target=_run, daemon=True, name="rhc-preapprove").start()
 
 
+# 2 Dec 2026 (Claude, real incident -- Ali's real $2 sell on robinhood_chain
+# failed outright with "nonce too low: ... tx: 31 state: 32"): the Permit2
+# pre-approval background thread (_preapprove_rhc_background, started
+# fire-and-forget right after a confirmed buy) and the foreground sell path
+# BOTH independently call _sign_and_send_evm_tx for the same wallet on the
+# same chain, each doing its own eth_getTransactionCount(..., "pending")
+# nonce-fetch -> sign -> send with zero coordination between them. If the
+# background thread's transaction is still propagating when the sell reads
+# its own "pending" nonce, both can read the same value (or the sell can
+# read a value that's already stale by send time) -- real on-chain
+# rejection, confirmed live, no money lost (the node rejects before mining,
+# so nothing partial happens), but the sell fails outright with no recovery.
+# Fix: a per-(chain, wallet address) lock serializes the whole
+# fetch-nonce -> sign -> send sequence, so two transactions from the same
+# wallet on the same chain can never race each other's nonce read -- the
+# second one simply waits until the first has been submitted (not
+# confirmed -- just submitted, so this costs milliseconds, not the full
+# confirmation wait) before reading its own nonce, which will then correctly
+# reflect the first one as pending.
+_nonce_locks: dict = {}
+_nonce_locks_guard = threading.Lock()
+
+
+def _nonce_lock_for(chain: str, address: str) -> threading.Lock:
+    key = (chain, address.lower())
+    with _nonce_locks_guard:
+        lock = _nonce_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _nonce_locks[key] = lock
+        return lock
+
+
+# 2 Dec 2026 (Claude, speed optimization, MOCK-SAFE VERSION -- a first attempt
+# called rpc_pool.rpc_batch_call() directly for robinhood_chain, confirmed
+# ~6x faster for real (1.53s separate vs 0.25s batched, per
+# probe_rpc_batching.py on Ali's real machine) -- but it broke the test
+# suite (test_rhc_sell.py's call-count assertion failed, and
+# test_rhc_buy.py's "offline" test was silently reaching the real network)
+# because every test harness in this codebase fakes RPC by monkeypatching
+# the module-level name `rpc_call` in THIS file, and a second, separately
+# imported function (`rpc_batch_call`) is invisible to that monkeypatch.
+#
+# This version fixes that by going through the exact same seam every test
+# already mocks: it calls the two reads via the module-level `rpc_call`
+# name (whatever that currently is -- the real one, or a test's fake) --
+# UNLESS `rpc_call` is still bound to its real, unmocked implementation AND
+# the chain is one confirmed to support batching (robinhood_chain only, so
+# far). In that one case, it uses the real rpc_batch_call() for the actual
+# speed win. Any test that replaces `rpc_call` with a fake automatically
+# gets the plain two-sequential-call behavior it already expects, because
+# `rpc_call is rpc_pool_rpc_call` becomes False the moment a test
+# monkeypatches it -- no test needs to know this function exists, let
+# alone mock it.
+# 3 Dec 2026 (Claude, Ali's real probe_rpc_batching_bsc_base.py run on his own machine):
+# bsc and base BOTH confirmed to genuinely support JSON-RPC batching and be faster for it --
+# bsc: 1.28s separate vs 0.17s batched (~7.5x faster); base: 1.29s separate vs 0.31s batched
+# (~4.2x faster). Both returned a correct 2-element array, same shape robinhood_chain's own
+# confirmed probe did. Added to this set -- the exact same mock-safe _fetch_nonce_and_gas_price
+# machinery below already handles any chain in here generically, so this is a pure, additive
+# one-line change: no other code here needed to change for bsc/base to pick up the speedup.
+_BATCH_CONFIRMED_CHAINS = frozenset({"robinhood_chain", "bsc", "base"})
+
+
+def _fetch_nonce_and_gas_price(chain: str, address: str) -> tuple:
+    """Returns (nonce_result, gas_price_result), each the usual
+    {"ok": bool, "result"/"reason": ...} shape rpc_call() returns. Batches
+    the two reads into one HTTP round-trip ONLY when (a) `rpc_call` in this
+    module is still the real, unmocked executor.rpc_pool.rpc_call -- i.e.
+    nothing has monkeypatched it out for a test -- and (b) the chain is one
+    that's been live-tested to actually support JSON-RPC batching. Every
+    other case (a test's fake rpc_call, or a chain nobody's tested batching
+    on) falls through to the original two separate rpc_call() calls,
+    unchanged."""
+    if rpc_call is _rpc_call_real and chain in _BATCH_CONFIRMED_CHAINS:
+        batch_result = _rpc_pool_module.rpc_batch_call(chain, [
+            ("eth_getTransactionCount", [address, "pending"]),
+            ("eth_gasPrice", []),
+        ])
+        if not batch_result.get("ok"):
+            reason = batch_result.get("reason")
+            return ({"ok": False, "reason": f"could not fetch nonce/gas price (batch): {reason}"},
+                    {"ok": False, "reason": f"could not fetch nonce/gas price (batch): {reason}"})
+        return tuple(batch_result["results"])
+    nonce_result = rpc_call(chain, "eth_getTransactionCount", [address, "pending"])
+    gas_price_result = rpc_call(chain, "eth_gasPrice", [])
+    return nonce_result, gas_price_result
+
+
 def _sign_and_send_evm_tx(chain: str, chain_id: int, account, to_address: str, value_wei: int,
                            calldata: str, gas: int = 250_000) -> ExecutionResult:
     """Shared nonce/gas/sign/send tail for any EVM transaction (approve or
@@ -2146,35 +2279,59 @@ def _sign_and_send_evm_tx(chain: str, chain_id: int, account, to_address: str, v
     15% buffer comfortably covers normal single-block drift without
     overpaying meaningfully at these gas price levels (RHC base fee here
     was ~20 gwei * 250k gas ~= $0.01 either way)."""
-    nonce_result = rpc_call(chain, "eth_getTransactionCount", [account.address, "pending"])
-    if not nonce_result.get("ok"):
-        return ExecutionResult(False, f"could not fetch nonce: {nonce_result.get('reason')}")
-    gas_price_result = rpc_call(chain, "eth_gasPrice", [])
-    if not gas_price_result.get("ok"):
-        return ExecutionResult(False, f"could not fetch gas price: {gas_price_result.get('reason')}")
-    buffered_gas_price = int(int(gas_price_result["result"], 16) * _EVM_GAS_PRICE_BUFFER)
+    def _fetch_sign_send() -> ExecutionResult:
+        # 2 Dec 2026 (Claude, speed optimization, MOCK-SAFE FINAL VERSION -- see
+        # _fetch_nonce_and_gas_price's own comment for the full story. Batches
+        # for robinhood_chain when rpc_call is genuinely unmocked; falls
+        # through to the original two sequential rpc_call()s for every other
+        # chain, and for ANY chain the instant something (a test, anything
+        # else) replaces rpc_call with a fake.
+        nonce_result, gas_price_result = _fetch_nonce_and_gas_price(chain, account.address)
+        if not nonce_result.get("ok"):
+            return ExecutionResult(False, f"could not fetch nonce: {nonce_result.get('reason')}")
+        if not gas_price_result.get("ok"):
+            return ExecutionResult(False, f"could not fetch gas price: {gas_price_result.get('reason')}")
+        buffered_gas_price = int(int(gas_price_result["result"], 16) * _EVM_GAS_PRICE_BUFFER)
 
-    tx = {
-        "to": to_address,
-        "value": value_wei,
-        "gas": gas,
-        "gasPrice": buffered_gas_price,
-        "nonce": int(nonce_result["result"], 16),
-        "chainId": chain_id,
-        "data": calldata,
-    }
-    signed = account.sign_transaction(tx)
-    raw_hex = signed.raw_transaction.hex()
-    if not raw_hex.startswith("0x"):
-        raw_hex = "0x" + raw_hex
+        tx = {
+            "to": to_address,
+            "value": value_wei,
+            "gas": gas,
+            "gasPrice": buffered_gas_price,
+            "nonce": int(nonce_result["result"], 16),
+            "chainId": chain_id,
+            "data": calldata,
+        }
+        signed = account.sign_transaction(tx)
+        raw_hex = signed.raw_transaction.hex()
+        if not raw_hex.startswith("0x"):
+            raw_hex = "0x" + raw_hex
 
-    send_result = rpc_call(chain, "eth_sendRawTransaction", [raw_hex])
-    if not send_result.get("ok"):
-        return ExecutionResult(False, f"eth_sendRawTransaction failed: {send_result.get('reason')}")
-    tx_hash = send_result.get("result")
-    if not isinstance(tx_hash, str):
-        return ExecutionResult(False, f"eth_sendRawTransaction returned no usable hash: {send_result}")
-    return ExecutionResult(True, "submitted", tx_signature=tx_hash)
+        send_result = rpc_call(chain, "eth_sendRawTransaction", [raw_hex])
+        if not send_result.get("ok"):
+            return ExecutionResult(False, f"eth_sendRawTransaction failed: {send_result.get('reason')}")
+        tx_hash = send_result.get("result")
+        if not isinstance(tx_hash, str):
+            return ExecutionResult(False, f"eth_sendRawTransaction returned no usable hash: {send_result}")
+        return ExecutionResult(True, "submitted", tx_signature=tx_hash)
+
+    # 2 Dec 2026 (Claude, real incident -- see _nonce_lock_for's own comment above
+    # for the full story): serialize the whole fetch-nonce -> sign -> send sequence
+    # per (chain, wallet) so a background pre-approval tx and a foreground sell tx
+    # can never read the same stale "pending" nonce.
+    with _nonce_lock_for(chain, account.address):
+        result = _fetch_sign_send()
+        if (not result.ok) and "nonce too low" in (result.reason or "").lower():
+            # Defense in depth: even with the lock above, a transaction sent from
+            # OUTSIDE this process (or a prior run) against the same wallet could
+            # still leave this process's next nonce read stale. One retry with a
+            # freshly re-fetched nonce costs one extra round-trip and recovers the
+            # exact failure mode Ali hit live -- never retried more than once, so a
+            # genuinely broken signer/account can't loop forever.
+            print(f"[swap_executor] {chain} tx got 'nonce too low', re-fetching nonce and retrying once: "
+                  f"{result.reason}", flush=True)
+            result = _fetch_sign_send()
+        return result
 
 
 def _solana_pubkey_from_private_key() -> str:

@@ -34,7 +34,26 @@ from executor.moonbag import DEFAULT_TRIM_LADDER
 # 9 Nov 2026 (Ali, CHANGES_9NOV2026.md item 5): off by default -- opt-in flag, same pattern as
 # every other 9 Nov addition (EARLY_TRIM_MULT, LIQ_VELOCITY_DROP_PCT), so this never changes
 # behavior until explicitly turned on via env var.
-PROBATION_SIZING_ENABLED = os.environ.get("PROBATION_SIZING_ENABLED", "false").lower() == "true"
+# 2 Dec 2026 (Claude, same real bug class as COLD_STATE_FILE's own fix -- see that function's
+# comment in state.py): this used to be a plain module-level constant, frozen the FIRST time
+# executor/paper_ledger.py was imported anywhere in the process. Confirmed live on Ali's real
+# machine: dashboard.py's module-level load_dotenv() call (which already leaks his real
+# production .env into os.environ for the rest of the pytest PROCESS, not just one test file --
+# see tests/conftest.py's own long-standing docstring on this exact hazard) sets
+# PROBATION_SIZING_ENABLED=true from his real .env. Whichever test file happens to import
+# dashboard.py (directly or transitively, e.g. via scheduler.py) BEFORE paper_ledger.py is first
+# imported in that process determines whether this constant freezes True or False for every
+# single test that runs afterward -- a genuinely order-dependent test bug, not a flaky one.
+# Confirmed: test_momentum_lane.py triggers this before test_paper_ledger.py in file order,
+# silently halving every robinhood_chain/base paper position's usd via
+# probation_sizing.PROBATION_INITIAL_FRACTION (0.5) for every test that runs after it in the same
+# process -- exactly matching the test failures Ali reported (-250.0 instead of -500.0, etc).
+# Converted to a function that re-reads os.environ live on every call, same fix shape as
+# state._cold_state_file(). tests/conftest.py now also resets this to the safe "false" test
+# default before every test (same pattern already used there for CONFIG/EXECUTOR_CONFIG), so an
+# individual test can still monkeypatch os.environ itself to exercise the True path on purpose.
+def _probation_sizing_enabled() -> bool:
+    return os.environ.get("PROBATION_SIZING_ENABLED", "false").lower() == "true"
 
 
 def _f_env(name: str, default: float) -> float:
@@ -291,7 +310,7 @@ def _open_paper_unlocked(chain: str, token: str, source: str, signal: str, usd: 
     # probation_sizing.py's own module docstring for the full mechanism and honesty flags. Ali's
     # explicit design requirement: gradual, evidence-based scale-up, not a permanent haircut, so a
     # confirmed-good entry still captures full upside from the point it proves itself onward.
-    if PROBATION_SIZING_ENABLED:
+    if _probation_sizing_enabled():
         from probation_sizing import start_probation
         start_probation(pos, full_usd=pos["usd"])
     book[pid] = pos
@@ -1125,7 +1144,7 @@ def manage(snapshot_fn: Optional[Callable[[str, str], Optional[dict]]] = None, n
         # positions with pos.get("probation") True (set at open time, see open path above) --
         # a complete no-op for every position opened before this flag existed or on an
         # out-of-scope chain.
-        if PROBATION_SIZING_ENABLED and pos.get("probation"):
+        if _probation_sizing_enabled() and pos.get("probation"):
             from probation_sizing import update_probation
             update_probation(pos, liq, _prev_liq, mcap, now=now)
         _velocity_drop_pct = float(os.environ.get("LIQ_VELOCITY_DROP_PCT", "0.0"))  # 0.0 = disabled (baseline)

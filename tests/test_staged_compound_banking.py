@@ -1,11 +1,23 @@
 """Tests for compound's staged profit-banking (Ali, 31 Oct 2026 -- see executor/books.py
 COMPOUND_STAGES comment for the full backtest reasoning behind this structure).
 
-Stages: cross $1,000 total value -> bank 32.5% of $1,000; cross $5,000 -> bank 37.5% of
-$5,000; cross $10,000 -> bank 55% of $10,000; cross $20,000 -> bank 0% (that IS the goal).
-Each stage banks a fixed dollar amount (threshold * bank_pct) the first time its threshold
-is crossed, and that money stays banked even if total value later falls back below the
-threshold (profit already taken off the table is never put back at risk).
+2 Dec 2026: updated to the CURRENT 6-stage table (17 Nov 2026, Ali explicit instruction to
+remove the old $10k banking ceiling) -- the old 3-stage 32.5%/37.5%/55% numbers below were from
+before that change and had gone stale, which is exactly why these tests were failing against
+the real code (confirmed: the real executor/books.py COMPOUND_STAGES table, not these tests,
+reflects Ali's actual approved design). This update also fixes a real bug these stale
+expectations happened to be masking: _banked_vault_incremental() was banking a fraction of
+total_value even BELOW the first $1,000 threshold (see test_compound_no_stage_crossed_banks_
+nothing below) -- fixed in executor/books.py the same day this test file was updated.
+
+Current stages (COMPOUND_STAGES in executor/books.py): cross $1,000 -> bank 20% of $1,000 ($200);
+cross $5,000 -> bank 25% of $5,000 ($1,250, cumulative $1,450... but see below, each stage banks
+on the SLICE above the prior threshold, not the full threshold); cross $10,000 -> bank 30% of
+$10,000; cross $25,000 -> bank 30%; cross $100,000 -> bank 35%; cross $500,000 -> bank 45%.
+Each stage banks a FIXED step amount the instant its own threshold is crossed (nothing banked
+below it, nothing extra banked between thresholds), and that money stays banked even if total
+value later falls back below the threshold (profit already taken off the table is never put
+back at risk).
 """
 import time
 import pytest
@@ -35,28 +47,29 @@ def test_compound_no_stage_crossed_banks_nothing(monkeypatch):
 
 def test_compound_stage1_crossed_banks_fixed_amount(monkeypatch):
     _set_realized_pnl(monkeypatch, "compound", 950.0)  # seed 100 + 950 = total_value 1050, clears $1,000
-    # bank = 1000 * 0.325 = 325.00, NOT 1050 * 0.325
-    assert books.compound_banked("compound") == 325.0
-    assert books.banked("compound") == 325.0
+    # bank = 1000 * 0.20 = 200.00, NOT 1050 * 0.20 -- a fixed step the instant the threshold clears
+    assert books.compound_banked("compound") == 200.0
+    assert books.banked("compound") == 200.0
 
 
 def test_compound_stage1_and_stage2_crossed_stack(monkeypatch):
     _set_realized_pnl(monkeypatch, "compound", 4950.0)  # total_value = 5050, clears both $1k and $5k
-    expected = round(1000 * 0.325 + 5000 * 0.375, 2)  # 325 + 1875 = 2200.0
+    # stage1: 1000*0.20=200; stage2 banks on the SLICE above stage1 ((5000-1000)*0.25=1000) -> 1200.0
+    expected = round(1000 * 0.20 + (5000 - 1000) * 0.25, 2)
     assert books.compound_banked("compound") == expected
     assert books.banked("compound") == expected
 
 
 def test_compound_all_three_banking_stages_crossed(monkeypatch):
     _set_realized_pnl(monkeypatch, "compound", 9950.0)  # total_value = 10050, clears $1k/$5k/$10k
-    expected = round(1000 * 0.325 + 5000 * 0.375 + 10000 * 0.55, 2)  # 325 + 1875 + 5500 = 7700.0
+    expected = round(1000 * 0.20 + (5000 - 1000) * 0.25 + (10000 - 5000) * 0.30, 2)  # 2700.0
     assert books.compound_banked("compound") == expected
 
 
-def test_compound_final_20k_stage_banks_nothing_extra(monkeypatch):
-    _set_realized_pnl(monkeypatch, "compound", 19950.0)  # total_value = 20050, clears $20k stage too
-    # $20k stage has bank_pct=0.0 -- no extra banked beyond the first three stages
-    expected = round(1000 * 0.325 + 5000 * 0.375 + 10000 * 0.55, 2)
+def test_compound_fourth_25k_stage_banks_its_own_slice(monkeypatch):
+    _set_realized_pnl(monkeypatch, "compound", 24950.0)  # total_value = 25050, clears $1k/$5k/$10k/$25k
+    expected = round(1000 * 0.20 + (5000 - 1000) * 0.25 + (10000 - 5000) * 0.30
+                      + (25000 - 10000) * 0.30, 2)  # 7200.0
     assert books.compound_banked("compound") == expected
 
 
@@ -86,13 +99,13 @@ def test_sprint_core1_core2_untouched_by_staged_compound_logic(monkeypatch):
 
 
 def test_compound_equity_excludes_staged_bank(monkeypatch):
-    _set_realized_pnl(monkeypatch, "compound", 950.0)  # total_value 1050, bank 325
+    _set_realized_pnl(monkeypatch, "compound", 950.0)  # total_value 1050, bank 200 (stage1 fixed step)
     tv = books.total_value("compound")
     bk = books.banked("compound")
     eq = books.equity("compound")
     assert tv == 1050.0
-    assert bk == 325.0
-    assert eq == round(tv - bk, 2) == 725.0
+    assert bk == 200.0
+    assert eq == round(tv - bk, 2) == 850.0
 
 
 # ---- force_reseed() / go_live flow (Ali, 31 Oct 2026) -------------------------------------------
@@ -199,7 +212,7 @@ def test_compound_banked_uses_paper_ladder_when_not_live(monkeypatch):
     monkeypatch.setattr(books, "_live_books_from_env", lambda: set())
     _set_realized_pnl(monkeypatch, "compound", 950.0)  # paper total_value 1050, clears $1k paper-side
     _record_real_close("robinhood_chain", "RWontCount", "compound", 20.0, 50_000.0)  # huge real win, ignored
-    assert books.banked("compound") == 325.0  # paper-only answer, real close had zero effect
+    assert books.banked("compound") == 200.0  # paper-only answer (stage1 fixed step), real close had zero effect
 
 
 def test_compound_banked_uses_real_ladder_when_live(monkeypatch):
@@ -217,19 +230,20 @@ def test_compound_banked_uses_real_ladder_when_live(monkeypatch):
     _mock_live_wallet_usd(monkeypatch, 1030.0)  # live wallet balance after the real win below
     # One real closed trade: $20 in, +$930 real pnl (position closed -> committed_usd_real = 0,
     # so total_value_real = 1030 live wallet + 0 committed = 1030) -> clears the $1,000 real
-    # stage -> banks 1000 * 0.325 = 325.00.
+    # stage -> banks a fixed 1000 * 0.20 = 200.00 (the step for THIS stage only).
     _record_real_close("robinhood_chain", "R1", "compound", 20.0, 930.0)
     assert books.realized_pnl_real("compound") == 930.0
     assert books.total_value_real("compound") == 1030.0
-    assert books.compound_banked_real("compound") == 325.0
-    assert books.banked("compound") == 325.0  # banked() now returns the REAL answer, not paper's
+    assert books.compound_banked_real("compound") == 200.0
+    assert books.banked("compound") == 200.0  # banked() now returns the REAL answer, not paper's
 
 
 def test_compound_real_ladder_stacks_stages_same_as_paper(monkeypatch):
     monkeypatch.setattr(books, "_live_books_from_env", lambda: {"compound"})
     _mock_live_wallet_usd(monkeypatch, 5050.0)  # live wallet balance clears both $1k and $5k real stages
     _record_real_close("robinhood_chain", "R1", "compound", 20.0, 4950.0)
-    expected = round(1000 * 0.325 + 5000 * 0.375, 2)  # 2200.0 -- same math as the paper ladder
+    # stage1 fixed step (1000*0.20=200) + stage2's OWN slice above stage1 ((5000-1000)*0.25=1000)
+    expected = round(1000 * 0.20 + (5000 - 1000) * 0.25, 2)  # 1200.0 -- same math as the paper ladder
     assert books.compound_banked_real("compound") == expected
     assert books.banked("compound") == expected
 
@@ -250,7 +264,7 @@ def test_compound_real_ladder_excludes_failed_real_buys(monkeypatch):
     assert books.realized_pnl_real("compound") == 930.0
     assert books.committed_usd_real("compound") == 0.0  # failed buy never actually committed real $
     assert books.total_value_real("compound") == 1030.0
-    assert books.compound_banked_real("compound") == 325.0
+    assert books.compound_banked_real("compound") == 200.0
 
 
 def test_sprint_compound_cascade_fires_off_real_banked_not_paper(monkeypatch, tmp_path):
@@ -273,15 +287,16 @@ def test_sprint_compound_cascade_fires_off_real_banked_not_paper(monkeypatch, tm
     assert books.banked("compound") == 0.0
     assert books.check_sprint_compound_cascade() is None  # must NOT fire on the paper number
 
-    # Now give compound a real win that clears $1,000 real stage -> real banked = $325, still
-    # under the $500 trigger -- cascade must still not fire.
+    # Now give compound a real win that clears $1,000 real stage -> real banked = a fixed $200
+    # (stage1's own step, 1000*0.20), still under the $500 trigger -- cascade must still not fire.
     _mock_live_wallet_usd(monkeypatch, 1030.0)
     _record_real_close("robinhood_chain", "R2", "compound", 20.0, 830.0)  # cumulative real pnl 930 -> total_value_real 1030
-    assert books.banked("compound") == 325.0
-    assert books.check_sprint_compound_cascade() is None  # 325 < 500, not yet
+    assert books.banked("compound") == 200.0
+    assert books.check_sprint_compound_cascade() is None  # 200 < 500, not yet
 
-    # One more real win pushes real banked past $500 -> cascade must fire now, pulling $300 out
-    # of compound and crediting sprint/core1/core2 $100 each as real deposited seed money.
+    # One more real win pushes the book past the $5,000 stage2 threshold -> real banked jumps to
+    # 1000*0.20 + (5000-1000)*0.25 = 1200.0, clearing $500 -- cascade must fire now, pulling $300
+    # out of compound and crediting sprint/core1/core2 $100 each as real deposited seed money.
     _mock_live_wallet_usd(monkeypatch, 6030.0)
     _record_real_close("robinhood_chain", "R3", "compound", 20.0, 5000.0)  # total_value_real now way past $5k
     assert books.banked("compound") >= 500.0

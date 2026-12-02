@@ -29,6 +29,71 @@ from config import CONFIG
 from utils.http import get_json, post_json, ApiUnreachable
 
 LOCAL_STATE_FILE = os.environ.get("GEM_ALERT_STATE_FILE", ".gem_alert_state.json")
+
+# 2 Dec 2026 (Ali, real incident: a $2 real test buy on robinhood_chain hung indefinitely,
+# traceback showed it stuck inside _local_file_lock() via rpc_pool.py's RPC-cooldown check --
+# NOT a blockchain/network problem). Root cause: this backend's own docstring above says every
+# write is meant to be "a single small JSON blob" since "the volumes involved (a handful of
+# tracked tokens/wallets) don't need" a real data-structure layer -- but two keys never covered by
+# that assumption (social-trend tracking and historical pool-launch archives, neither read nor
+# written by anything on the real trading path) had silently grown to ~1MB each, bloating the ONE
+# shared file+lock that EVERY state access -- including the RPC-cooldown check inside every single
+# real buy/sell's rpc_call() -- must fully read, lock, and (on writes) rewrite. With 4-5 real
+# processes (worker_fast_watch.py, local_runner.py, worker_early_watch.py, scheduler.py, plus any
+# ad-hoc script) all doing this many times a minute against a multi-MB file, lock wait times and
+# per-call JSON parse time (already separately measured and documented below, ~46ms/read on a slow
+# disk, at a SMALLER file size than today's) became large enough to stall real trading calls.
+#
+# Fix: move ONLY the confirmed non-hot-path, purely archival/bookkeeping keys listed in COLD_KEYS
+# into a SEPARATE file with its own separate lock. Every real trading key (RPC cooldowns, open/
+# closed positions, cascade/ladder/vault flags, budgets) stays in LOCAL_STATE_FILE exactly as
+# before -- same file, same lock, same guarantees, same shrink-guard protection. Callers never see
+# this split: get_value()/set_value()/atomic_update()/atomic_multi_update()/get_values() all still
+# take a plain key name and route it to the right file internally. No caller in the codebase
+# (trend_feeds.py, scheduler.py, dev_history.py, etc.) needed to change.
+#
+# Picking COLD_KEYS: every key here was confirmed, by a real grep across the codebase before this
+# fix was written, to be read/written ONLY by scanner/dashboard/archival code -- never by
+# executor/swap_executor.py, executor/rpc_pool.py, executor/books.py, or executor/paper_ledger.py's
+# real-money paths. None of them are in _SHRINK_GUARD_KEYS either, so moving them changes no
+# existing protection. If a future key grows large and is confirmed equally non-hot-path, add it
+# here the same way -- don't add a key you haven't actually traced the callers of.
+COLD_KEYS = frozenset({
+    "trend_terms_v1",              # trend_feeds.py / worker_early_watch.py -- TikTok/social trend tracking
+    "launch_archive",               # scheduler.py write, backtest_alert_replay.py read -- historical pool-launch archive
+    "dev_history_v1",               # dev_history.py -- dev-wallet launch history
+    "notable_wallet_seen_mints",    # layers/layer20_notable_wallet_watch.py -- seen-mint dedup set
+    "evm_wallets_v1",               # evm_wallets.py -- wallet->pool tracking, scanner-side
+    "dashboard_alert_feed",         # dashboard display feed, not read by any execution path
+    "st_fb_done_v1",                # st_enrich.py -- early-buyer enrichment dedup
+})
+# 2 Dec 2026 (Claude, real bug found via tests/test_madeonsol_pacing.py::
+# test_launch_archive -- a test monkeypatches state.LOCAL_STATE_FILE to an
+# isolated tmp_path file, calls append_launch_archive()/get_launch_archive(),
+# and got back 947 REAL production launch_archive records instead of its own
+# 2 test records): COLD_STATE_FILE used to be a plain module-level constant,
+# computed ONCE at import time as LOCAL_STATE_FILE + ".cold.json" -- frozen
+# at whatever LOCAL_STATE_FILE was the moment this module was first imported,
+# which on a real deployment is the real production path. Any later change to
+# LOCAL_STATE_FILE (a test's monkeypatch.setattr, or any other legitimate
+# runtime override) was silently ignored for every COLD_KEYS member
+# (launch_archive, trend_terms_v1, dev_history_v1, etc.) -- those kept
+# reading/writing the ORIGINAL cold file regardless, which is exactly how a
+# test using an isolated tmp_path for LOCAL_STATE_FILE still ended up reading
+# real production data back for a cold key. Now a function that re-derives
+# the path from the CURRENT LOCAL_STATE_FILE every time it's called, so a
+# test's monkeypatch.setattr(state, "LOCAL_STATE_FILE", ...) is correctly
+# picked up for cold keys too, exactly like it already was for hot keys.
+# The explicit GEM_ALERT_COLD_STATE_FILE env override still works exactly as
+# before: when set, it wins outright and LOCAL_STATE_FILE is never
+# consulted, matching the original behavior for a real deployment that sets
+# it once in .env.
+def _cold_state_file() -> str:
+    override = os.environ.get("GEM_ALERT_COLD_STATE_FILE")
+    if override:
+        return override
+    return LOCAL_STATE_FILE + ".cold.json"
+
 MC_HISTORY_MAX_POINTS = 20
 MC_HISTORY_MAX_AGE_SECONDS = 2 * 60 * 60  # 2 hours -- comfortably past Layer 8's 30-min window
 
@@ -187,7 +252,23 @@ _LOCAL_CACHE = {"path": None, "sig": None, "data": {}}
 # lock itself is per-process regardless of thread, but Python's own call stack is per-thread, so a
 # counter keyed by thread correctly tracks "does THIS call path already hold the file lock" without
 # falsely sharing state across unrelated threads in the same process.
+#
+# 2 Dec 2026: was a single flat counter (one file, one lock, so one counter was correct). Now that
+# a second, independent file+lock exists (COLD_STATE_FILE), the counter is keyed by the lock's own
+# path, via a dict on the same thread-local. This keeps every existing single-file call (which
+# never passed a path and always meant LOCAL_STATE_FILE) working identically, while letting a cold-
+# file lock and a hot-file lock be held independently without one's reentrancy depth being
+# mistaken for the other's -- holding the hot lock must NOT make a nested cold-file lock think it
+# already has that lock, or it would skip the real OS-level lock on a file it never actually holds.
 _LOCK_DEPTH = threading.local()
+
+
+def _lock_depth_map():
+    m = getattr(_LOCK_DEPTH, "m", None)
+    if m is None:
+        m = {}
+        _LOCK_DEPTH.m = m
+    return m
 
 
 def _local_sig(path):
@@ -199,19 +280,23 @@ def _local_sig(path):
 
 
 @contextlib.contextmanager
-def _local_file_lock(timeout: float = 15.0):
-    depth = getattr(_LOCK_DEPTH, "n", 0)
+def _local_file_lock(timeout: float = 15.0, path: str = None):
+    target = path or LOCAL_STATE_FILE
+    depth_map = _lock_depth_map()
+    depth = depth_map.get(target, 0)
     if depth > 0:
-        # Already held by an outer call on this thread/process -- re-entering would deadlock
-        # against ourselves (msvcrt.locking/fcntl.flock are not reentrant). Just track the depth
-        # and yield; the outer call still holds the real OS-level lock for the whole duration.
-        _LOCK_DEPTH.n = depth + 1
+        # Already held by an outer call on this thread/process for THIS SAME FILE -- re-entering
+        # would deadlock against ourselves (msvcrt.locking/fcntl.flock are not reentrant). Just
+        # track the depth and yield; the outer call still holds the real OS-level lock for the
+        # whole duration. A lock already held on the OTHER file does not hit this branch, since the
+        # depth is keyed by path.
+        depth_map[target] = depth + 1
         try:
             yield
         finally:
-            _LOCK_DEPTH.n = depth
+            depth_map[target] = depth
         return
-    lock_path = LOCAL_STATE_FILE + ".lock"
+    lock_path = target + ".lock"
     fh = open(lock_path, "a+")
     deadline = time.time() + timeout
     locked = False
@@ -231,10 +316,10 @@ def _local_file_lock(timeout: float = 15.0):
                 if time.time() > deadline:
                     break            # proceed unlocked rather than hang the bot forever
                 time.sleep(0.02)
-        _LOCK_DEPTH.n = 1
+        depth_map[target] = 1
         yield
     finally:
-        _LOCK_DEPTH.n = 0
+        depth_map[target] = 0
         if locked:
             try:
                 if os.name == "nt":
@@ -249,9 +334,10 @@ def _local_file_lock(timeout: float = 15.0):
         fh.close()
 
 
-def _local_read_file() -> dict:
+def _local_read_file(path: str = None) -> dict:
+    target = path or LOCAL_STATE_FILE
     try:
-        with open(LOCAL_STATE_FILE) as f:
+        with open(target) as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (ValueError, OSError):
@@ -279,7 +365,14 @@ def _local_load_all() -> dict:
     Trading correctness matters far more than shaving a disk read off each tick, so this no longer
     trusts the cache for correctness -- it re-reads and re-parses the file every call. Measured
     cost: ~46ms per read for the current ~1.9MB state file (slower bridge disk; native Windows
-    disk I/O should be faster), which is negligible against a 20-60s tick interval."""
+    disk I/O should be faster), which is negligible against a 20-60s tick interval.
+
+    2 Dec 2026: that ~1.9MB figure is exactly why COLD_KEYS exists now -- the file had grown past
+    3.2MB (nearly double) by the time the lock-contention bug above was diagnosed, making this same
+    per-call parse cost, and the lock-hold time around it, meaningfully worse. This function still
+    only ever reads LOCAL_STATE_FILE (the hot file); cold keys live in COLD_STATE_FILE and are
+    merged in by _local_get()/get_values(), not here, so this function's own cost stays tied to the
+    hot file's (now much smaller) size."""
     return _local_read_file()
 
 
@@ -364,9 +457,10 @@ class StateShrinkGuardError(RuntimeError):
     overwrite."""
 
 
-def _shrink_guard_check(new_data: dict):
+def _shrink_guard_check(new_data: dict, path: str = None):
+    target = path or LOCAL_STATE_FILE
     try:
-        cur_on_disk = _local_read_file()
+        cur_on_disk = _local_read_file(target)
     except Exception:
         return  # can't check against an unreadable file; don't block on top of that
     _whole_file_collapse_check(new_data, cur_on_disk)
@@ -381,7 +475,7 @@ def _shrink_guard_check(new_data: dict):
         if drop < _SHRINK_GUARD_MIN_ABS_DROP:
             continue
         if cur_len > 0 and new_len < cur_len * _SHRINK_GUARD_MIN_RATIO:
-            side_path = LOCAL_STATE_FILE + f".BLOCKED_SHRINK_{int(time.time())}.json"
+            side_path = target + f".BLOCKED_SHRINK_{int(time.time())}.json"
             try:
                 with open(side_path, "w", encoding="utf-8") as f:
                     json.dump(new_data, f)
@@ -395,9 +489,16 @@ def _shrink_guard_check(new_data: dict):
             )
 
 
-def _local_save_all(data: dict):
-    _shrink_guard_check(data)
-    directory = os.path.dirname(os.path.abspath(LOCAL_STATE_FILE))
+def _local_save_all(data: dict, path: str = None):
+    # 2 Dec 2026: path param added for COLD_STATE_FILE support. None of _SHRINK_GUARD_KEYS or the
+    # whole-file-collapse check's assumptions apply to the cold file (it never holds any of those
+    # keys, and its own key count is unrelated to the hot file's), so the shrink guard is skipped
+    # entirely for any non-default path -- it only ever existed to protect real trading-state keys,
+    # all of which stay in LOCAL_STATE_FILE.
+    target = path or LOCAL_STATE_FILE
+    if target == LOCAL_STATE_FILE:
+        _shrink_guard_check(data, target)
+    directory = os.path.dirname(os.path.abspath(target))
     fd, tmp = tempfile.mkstemp(prefix=".gem_state_", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w") as f:
@@ -414,7 +515,7 @@ def _local_save_all(data: dict):
         _delay = 0.05
         for attempt in range(60):
             try:
-                os.replace(tmp, LOCAL_STATE_FILE)
+                os.replace(tmp, target)
                 break
             except PermissionError:
                 if attempt == 59:
@@ -425,7 +526,8 @@ def _local_save_all(data: dict):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
+    if target == LOCAL_STATE_FILE:
+        _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
 
 
 def _local_get(key: str):
@@ -437,16 +539,102 @@ def _local_get(key: str):
     # above): the nested call just tracks depth and reuses the outer lock rather than deadlocking.
     # Against a genuinely separate OS process, this read now always waits for that process's write
     # to finish (or vice versa) instead of landing mid os.replace().
+    #
+    # 2 Dec 2026: a COLD_KEYS member now reads from COLD_STATE_FILE under ITS OWN separate lock --
+    # never the hot file's lock -- so a slow/contended cold read can no longer block a hot read (or
+    # vice versa). Every other key is completely unaffected: same file, same lock, same behavior.
+    #
+    # One-time migration runs here (before the branch below) so a process whose very first local-
+    # state access happens to be a cold-key read still finds that key's existing real data, instead
+    # of seeing an empty cold file because migration hadn't run yet.
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    if key in COLD_KEYS:
+        with _local_file_lock(path=_cold_state_file()):
+            return copy.deepcopy(_local_read_file(_cold_state_file()).get(key))
     with _local_file_lock():
         return copy.deepcopy(_local_load_all().get(key))
 
 
 def _local_set(key: str, value) -> bool:
+    # 2 Dec 2026: same cold/hot split as _local_get() above, same reasoning -- a cold-key write
+    # takes only the cold file's lock and rewrites only the (now much smaller) cold file, never
+    # touching or waiting on the hot file at all. Same one-time migration trigger as _local_get().
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    if key in COLD_KEYS:
+        with _local_file_lock(path=_cold_state_file()):
+            data = dict(_local_read_file(_cold_state_file()))
+            data[key] = value
+            _local_save_all(data, path=_cold_state_file())
+        return True
     with _local_file_lock():
         data = dict(_local_read_file())          # always start from the newest file contents
         data[key] = value
         _local_save_all(data)
     return True
+
+
+_COLD_MIGRATION_DONE = False
+
+
+def _migrate_cold_keys_once():
+    """2 Dec 2026: one-time move of any COLD_KEYS member already sitting in the live hot file
+    (LOCAL_STATE_FILE) into COLD_STATE_FILE, so existing data (today's real trend_terms_v1,
+    launch_archive, etc.) is carried over automatically -- nobody has to manually export/import
+    anything, and nothing is lost.
+
+    Safety:
+    - Takes BOTH locks (hot then cold, always in that order, to avoid any possible lock-ordering
+      deadlock against a future caller that might one day need both) for the whole move, so no
+      other process can read a half-migrated state in between.
+    - Pure move: writes each cold key into the cold file, then removes it from the hot file, in the
+      same locked section -- a key is never briefly duplicated-and-then-vanished in a way a crash
+      mid-way could lose data (a crash before the hot-file rewrite leaves the key safely in BOTH
+      files, which is harmless -- the cold file wins per the guard below -- rather than in neither).
+    - Idempotent and safe across concurrent processes: guarded by a module-level flag AND an
+      on-disk marker file, so even if several real processes (worker_fast_watch.py, scheduler.py,
+      etc.) all start at once after this patch ships, only the first one to win the hot-file lock
+      actually performs the move; every other process sees the marker (or finds no cold keys left
+      in the hot file) and does nothing.
+    - Never touches any key outside COLD_KEYS -- every trading-state key in the hot file is left
+      byte-for-byte as it was.
+    - If the cold file somehow already has a newer/different value for a key than the hot file at
+      migration time (shouldn't happen on a first run, but guarded anyway), the COLD file's value
+      wins and is treated as authoritative, since it would only exist there if a previous migration
+      attempt partially completed."""
+    global _COLD_MIGRATION_DONE
+    if _COLD_MIGRATION_DONE:
+        return
+    marker = _cold_state_file() + ".migrated"
+    if os.path.exists(marker):
+        _COLD_MIGRATION_DONE = True
+        return
+    with _local_file_lock():  # hot lock first
+        hot_data = dict(_local_read_file())
+        to_move = {k: v for k, v in hot_data.items() if k in COLD_KEYS}
+        if not to_move:
+            # Nothing to migrate (fresh install, or a previous run already moved everything) --
+            # still write the marker so future startups skip this check instantly.
+            with contextlib.suppress(OSError):
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write(f"no cold keys present in hot file at {time.time()}\n")
+            _COLD_MIGRATION_DONE = True
+            return
+        with _local_file_lock(path=_cold_state_file()):
+            cold_data = dict(_local_read_file(_cold_state_file()))
+            for k, v in to_move.items():
+                if k not in cold_data:        # cold file wins if it already has a value
+                    cold_data[k] = v
+            _local_save_all(cold_data, path=_cold_state_file())
+        # Only remove from the hot file AFTER the cold file write above has succeeded.
+        remaining_hot = {k: v for k, v in hot_data.items() if k not in COLD_KEYS}
+        _local_save_all(remaining_hot)
+        with contextlib.suppress(OSError):
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(f"migrated {len(to_move)} cold keys at {time.time()}: "
+                        f"{sorted(to_move.keys())}\n")
+    _COLD_MIGRATION_DONE = True
 
 
 def atomic_update(key: str, fn):
@@ -471,19 +659,28 @@ def atomic_update(key: str, fn):
     Only local_json uses real cross-process file locking at all (Upstash's REST calls are already
     atomic server-side per request), so this is a no-op passthrough on that backend -- callers that
     want this guarantee on Upstash too would need a different mechanism, not added here since
-    nothing currently needs it there."""
+    nothing currently needs it there.
+
+    2 Dec 2026: no current caller targets a COLD_KEYS member with this function (checked directly:
+    every real caller is trading-state -- phase_target, cascade/ladder checks, position math), but
+    routed correctly here anyway rather than silently writing a cold key into the wrong file if that
+    ever changes."""
     if backend() == "upstash":
         cur = get_value(key)
         new = fn(cur)
         set_value(key, new)
         return new
-    with _local_file_lock():
-        data = dict(_local_read_file())
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    target = _cold_state_file() if key in COLD_KEYS else LOCAL_STATE_FILE
+    with _local_file_lock(path=target):
+        data = dict(_local_read_file(target))
         cur = data.get(key)
         new = fn(cur)
         data[key] = new
-        _local_save_all(data)
-    _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
+        _local_save_all(data, path=target)
+    if target == LOCAL_STATE_FILE:
+        _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
     return new
 
 
@@ -514,16 +711,32 @@ def atomic_multi_update(updates: dict):
     Same backend split as atomic_update(): local_json gets the real lock; upstash (whose REST
     calls are already atomic per-request, but not across the two of them together) falls back to
     sequential set_value() calls, since nothing currently depends on true multi-key atomicity on
-    that backend."""
+    that backend.
+
+    2 Dec 2026: every real caller writes only trading-state keys together (OPEN_KEY+CLOSED_KEY,
+    etc.) -- none mix in a COLD_KEYS member. If one ever did, this splits the updates by target
+    file and locks/writes each file once, so a cold key never ends up written into the hot file (or
+    vice versa); the two files are still updated as two separate atomic groups, not one combined
+    transaction across both, since nothing today needs cross-file atomicity."""
     if backend() == "upstash":
         for k, v in updates.items():
             set_value(k, v)
         return
-    with _local_file_lock():
-        data = dict(_local_read_file())
-        data.update(updates)
-        _local_save_all(data)
-    _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    hot_updates = {k: v for k, v in updates.items() if k not in COLD_KEYS}
+    cold_updates = {k: v for k, v in updates.items() if k in COLD_KEYS}
+    if hot_updates:
+        with _local_file_lock():
+            data = dict(_local_read_file())
+            data.update(hot_updates)
+            _local_save_all(data)
+        _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
+    if cold_updates:
+        with _local_file_lock(path=_cold_state_file()):
+            data = dict(_local_read_file(_cold_state_file()))
+            data.update(cold_updates)
+            _local_save_all(data, path=_cold_state_file())
 
 
 def atomic_multi_fn(keys, fn):
@@ -543,20 +756,36 @@ def atomic_multi_fn(keys, fn):
     dict of {key: new_value} to write -- also under the same lock, so no other process can read or
     write any of those keys in between. Verified in isolation before being wired into any live
     file: same 6-subprocess, 322-real-close test as above, rebuilt on this function -- 322 claimed
-    closes, 322 survivors in CLOSED_KEY, 0 lost."""
+    closes, 322 survivors in CLOSED_KEY, 0 lost.
+
+    2 Dec 2026: every real caller passes only trading-state keys (confirmed: open/closed-position
+    pairs, books keys). If `keys` is ever all-cold or all-hot, this still routes to the right single
+    file. A genuine MIX of cold and hot keys in one call isn't supported (would need true two-file
+    atomicity nothing currently needs) and raises clearly instead of silently doing the wrong
+    thing -- add real cross-file support here first if a future caller needs that."""
     if backend() == "upstash":
         cur = {k: get_value(k) for k in keys}
         new = fn(cur)
         for k, v in new.items():
             set_value(k, v)
         return new
-    with _local_file_lock():
-        data = dict(_local_read_file())
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    is_cold = [k in COLD_KEYS for k in keys]
+    if any(is_cold) and not all(is_cold):
+        raise ValueError(
+            f"atomic_multi_fn: keys mix COLD_KEYS and hot keys ({keys!r}) -- not supported, "
+            f"would need real cross-file atomicity. Split into two calls or add that support."
+        )
+    target = _cold_state_file() if (is_cold and is_cold[0]) else LOCAL_STATE_FILE
+    with _local_file_lock(path=target):
+        data = dict(_local_read_file(target))
         cur = {k: data.get(k) for k in keys}
         new = fn(cur)
         data.update(new)
-        _local_save_all(data)
-    _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
+        _local_save_all(data, path=target)
+    if target == LOCAL_STATE_FILE:
+        _LOCAL_CACHE.update(path=LOCAL_STATE_FILE, sig=_local_sig(LOCAL_STATE_FILE), data=data)
     return new
 
 
@@ -644,9 +873,25 @@ def get_values(keys: List[str]) -> dict:
     _count()
     # 6 Nov 2026 (Ali): same unlocked-read gap as _local_get() above -- this used to call
     # _local_load_all() directly with no lock. Now locked (reentrant-safe) for the same reason.
-    with _local_file_lock():
-        data = _local_load_all()
-        return {k: copy.deepcopy(data.get(k)) for k in keys}
+    #
+    # 2 Dec 2026: split by COLD_KEYS same as _local_get() -- a batch that asks for a mix of hot and
+    # cold keys now takes each file's lock separately (never both at once from a bare call like
+    # this), reads each once, and merges the results. A batch of all-hot keys (the common case)
+    # costs exactly what it did before -- one hot-file lock, one read.
+    if not _COLD_MIGRATION_DONE:
+        _migrate_cold_keys_once()
+    hot_keys = [k for k in keys if k not in COLD_KEYS]
+    cold_keys_req = [k for k in keys if k in COLD_KEYS]
+    out = {}
+    if hot_keys:
+        with _local_file_lock():
+            data = _local_load_all()
+            out.update({k: copy.deepcopy(data.get(k)) for k in hot_keys})
+    if cold_keys_req:
+        with _local_file_lock(path=_cold_state_file()):
+            data = _local_read_file(_cold_state_file())
+            out.update({k: copy.deepcopy(data.get(k)) for k in cold_keys_req})
+    return out
 
 
 def set_value(key: str, value) -> bool:
