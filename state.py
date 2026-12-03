@@ -67,6 +67,30 @@ COLD_KEYS = frozenset({
     "dashboard_alert_feed",         # dashboard display feed, not read by any execution path
     "st_fb_done_v1",                # st_enrich.py -- early-buyer enrichment dedup
 })
+
+# 3 Dec 2026 (Claude, real incident: recurring PermissionError on .gem_alert_state.json writes,
+# root-caused to state.record_madeonsol_routine_calls() -> set_value() -> _local_set() contending
+# for the SAME hot-file lock every RHC/base trading write also needs). Both "madeonsol_calls:<day>"
+# and "madeonsol_routine_calls:<day>" are pure once-a-day-rotating rate-limit counters -- exactly
+# the "confirmed non-hot-path, purely archival/bookkeeping" profile COLD_KEYS already exists for
+# (see the 2 Dec 2026 comment above) -- but COLD_KEYS is a frozenset of exact key names, and these
+# two keys are date-suffixed, so they can never literally match it. Rather than touch the meaning
+# of COLD_KEYS itself (6 call sites below depend on its exact-match behavior for every existing
+# member), this adds a separate, additive prefix set and a single _is_cold_key() helper -- every
+# `key in COLD_KEYS` / `k in COLD_KEYS` check below is replaced with a call to it. Exact-match
+# behavior for every current COLD_KEYS member is completely unchanged; only these two date-prefixed
+# counters newly route to the cold file and its own separate lock, off the hot file's contention
+# path entirely.
+COLD_KEY_PREFIXES = (
+    "madeonsol_calls:",
+    "madeonsol_routine_calls:",
+)
+
+
+def _is_cold_key(key: str) -> bool:
+    if key in COLD_KEYS:
+        return True
+    return key.startswith(COLD_KEY_PREFIXES)
 # 2 Dec 2026 (Claude, real bug found via tests/test_madeonsol_pacing.py::
 # test_launch_archive -- a test monkeypatches state.LOCAL_STATE_FILE to an
 # isolated tmp_path file, calls append_launch_archive()/get_launch_archive(),
@@ -549,7 +573,7 @@ def _local_get(key: str):
     # of seeing an empty cold file because migration hadn't run yet.
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    if key in COLD_KEYS:
+    if _is_cold_key(key):
         with _local_file_lock(path=_cold_state_file()):
             return copy.deepcopy(_local_read_file(_cold_state_file()).get(key))
     with _local_file_lock():
@@ -562,7 +586,7 @@ def _local_set(key: str, value) -> bool:
     # touching or waiting on the hot file at all. Same one-time migration trigger as _local_get().
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    if key in COLD_KEYS:
+    if _is_cold_key(key):
         with _local_file_lock(path=_cold_state_file()):
             data = dict(_local_read_file(_cold_state_file()))
             data[key] = value
@@ -672,7 +696,7 @@ def atomic_update(key: str, fn):
         return new
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    target = _cold_state_file() if key in COLD_KEYS else LOCAL_STATE_FILE
+    target = _cold_state_file() if _is_cold_key(key) else LOCAL_STATE_FILE
     with _local_file_lock(path=target):
         data = dict(_local_read_file(target))
         cur = data.get(key)
@@ -724,8 +748,8 @@ def atomic_multi_update(updates: dict):
         return
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    hot_updates = {k: v for k, v in updates.items() if k not in COLD_KEYS}
-    cold_updates = {k: v for k, v in updates.items() if k in COLD_KEYS}
+    hot_updates = {k: v for k, v in updates.items() if not _is_cold_key(k)}
+    cold_updates = {k: v for k, v in updates.items() if _is_cold_key(k)}
     if hot_updates:
         with _local_file_lock():
             data = dict(_local_read_file())
@@ -771,7 +795,7 @@ def atomic_multi_fn(keys, fn):
         return new
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    is_cold = [k in COLD_KEYS for k in keys]
+    is_cold = [_is_cold_key(k) for k in keys]
     if any(is_cold) and not all(is_cold):
         raise ValueError(
             f"atomic_multi_fn: keys mix COLD_KEYS and hot keys ({keys!r}) -- not supported, "
@@ -880,8 +904,8 @@ def get_values(keys: List[str]) -> dict:
     # costs exactly what it did before -- one hot-file lock, one read.
     if not _COLD_MIGRATION_DONE:
         _migrate_cold_keys_once()
-    hot_keys = [k for k in keys if k not in COLD_KEYS]
-    cold_keys_req = [k for k in keys if k in COLD_KEYS]
+    hot_keys = [k for k in keys if not _is_cold_key(k)]
+    cold_keys_req = [k for k in keys if _is_cold_key(k)]
     out = {}
     if hot_keys:
         with _local_file_lock():
