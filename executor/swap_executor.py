@@ -350,8 +350,20 @@ def _log_trade(side: str, chain: str, token: str, result: "ExecutionResult", rea
     15 Nov 2026: now also passes elapsed_seconds through to the trade log, so the dashboard
     can show REAL submit-to-confirm timing per trade -- see ExecutionResult.elapsed_seconds."""
     try:
+        # 3 Dec 2026 (Ali, real incident): the trigger reason (e.g. "compound
+        # scalper time_stop: ...") used to completely replace result.reason
+        # (the actual technical outcome from the chain-specific sell/buy --
+        # quote failure, approve failure, confirm timeout, or real success)
+        # whenever a caller passed a non-empty `reason`. That made every
+        # failed sell/buy show only WHY the attempt was triggered, never WHY
+        # it actually failed on-chain -- the exact gap that made the base
+        # sell loop undiagnosable from the dashboard alone. Now both are kept.
+        if reason and result.reason and reason != result.reason:
+            combined_reason = f"{reason} -- {result.reason}"
+        else:
+            combined_reason = reason or result.reason
         state.log_trade_event(
-            side=side, chain=chain, token=token, ok=result.ok, reason=reason or result.reason,
+            side=side, chain=chain, token=token, ok=result.ok, reason=combined_reason,
             amount_tokens=result.filled_amount_tokens, usd_amount=result.filled_usd,
             tx_signature=result.tx_signature, elapsed_seconds=result.elapsed_seconds,
         )
