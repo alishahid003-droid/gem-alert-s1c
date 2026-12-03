@@ -685,6 +685,31 @@ def check_and_manage(current_mcap_usd: Optional[float]) -> Optional[dict]:
     if not pos:
         return {"exit_decision": decision, "sell_attempted": True, "sell_result": result}
 
+    # 4 Dec 2026 (Ali, real incident -- a dead/zero-balance Base position retried a failing
+    # sell every ~20s for 3+ hours straight, blocking entry_gate from ever firing again since
+    # "a position is already open -- sequential mode" never clears): a sell can fail for a
+    # reason the wallet will NEVER recover from on its own (the token amount this pool thinks
+    # it holds converts to 0 real on-chain units -- confirmed, via real wallet/MetaMask check,
+    # to mean the position is genuinely gone/worthless, not a transient RPC hiccup). Retrying
+    # forever never helps in that specific case; it only blocks every future real trade this
+    # pool could otherwise take. Force-close ONLY on this exact, unrecoverable reason string
+    # -- every other failure (RPC down, rate-limited, slippage too high, gas issue) is left
+    # completely alone and keeps retrying exactly as before, since those genuinely can clear
+    # up next cycle and forcing a close there would hide a real, fixable problem instead.
+    if not result.ok and "converts to 0 raw units" in (result.reason or ""):
+        pool.setdefault("trades", []).append({
+            "chain": pos["chain"], "token": pos["token"], "exit_type": "dead_position_forced_close",
+            "reason": f"forced closed, never recoverable: {result.reason}",
+            "pct_sold": 1.0, "filled_usd": 0.0, "pnl_usd": -pos.get("position_usd", 0.0),
+            "ts": time.time(), "profile": pos.get("profile"),
+        })
+        pool["consecutive_losses"] = pool.get("consecutive_losses", 0) + 1
+        pool["open_position"] = None  # stop the infinite retry -- entry_gate can fire again next cycle
+        _evaluate_trip(pool)
+        _save_pool(pool)
+        return {"exit_decision": decision, "sell_attempted": True, "sell_result": result,
+                "forced_close": True}
+
     if result.ok and result.filled_usd is not None:
         cost_basis = pos["position_usd"] * decision.pct_to_sell
         pnl = result.filled_usd - cost_basis
