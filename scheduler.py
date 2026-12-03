@@ -370,6 +370,18 @@ def _safe(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except ApiUnreachable as e:
+        # 4 Dec 2026 (Ali, real incident): this used to swallow a genuine network-level
+        # failure into a plain dict with NO log line at all. Callers like
+        # _run_position_management_cycle only act on a dict that has a "decision" key,
+        # so this silent {"ok": False, ...} was indistinguishable from "nothing happened
+        # this cycle" -- meaning a real sell attempt could fail deep inside execute_sell
+        # (e.g. the token-decimals eth_call itself hitting a dead/rate-limited RPC) with
+        # ZERO trace anywhere in the logs. Printing here closes that blind spot: every
+        # network-level failure this wrapper catches is now visible in the same log the
+        # rest of this cycle already writes to, with the real function name and args so
+        # it's traceable to exactly which call failed.
+        fn_name = getattr(fn, "__name__", repr(fn))
+        print(f"[scheduler:_safe] {fn_name}({args!r}) hit a network-level failure: {e}", flush=True)
         return {"ok": False, "reason": f"network unreachable: {e}"}
 
 
