@@ -223,6 +223,11 @@ def rpc_call(chain: str, method: str, params: list, timeout: Optional[int] = Non
         endpoints = list(pool)
     for url in endpoints:
         try:
+            import api_budget  # shared, proactive, cross-process RPC pacing -- added 3 Dec 2026
+            api_budget.gate(url)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             resp = post_json(url, json=payload, timeout=timeout)
         except ApiUnreachable as e:
             # Real bug found Sept 30 2026: a genuine network-level failure
@@ -306,6 +311,11 @@ def rpc_batch_call(chain: str, calls: list, timeout: Optional[int] = None) -> di
     if not endpoints:
         endpoints = list(pool)
     for url in endpoints:
+        try:
+            import api_budget  # shared, proactive, cross-process RPC pacing -- added 3 Dec 2026
+            api_budget.gate(url)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             resp = post_json(url, json=payload, timeout=timeout)
         except ApiUnreachable as e:

@@ -29,6 +29,32 @@ LIMITS = {
     "jup.ag": ("Jupiter", None, 60),
     "helius": ("Helius RPC", None, None),
     "solana": ("Solana RPC", None, None),
+    # Added 3 Dec 2026 (Claude, real incident -- "no Uniswap v4 pool found ... eth_getLogs
+    # failed: all pool endpoints for 'robinhood_chain' failed or rate-limited" on a real buy
+    # attempt, while a standalone eth_getBalance call to the same host succeeded moments
+    # earlier/later). Root cause confirmed by reading this file + executor/rpc_pool.py: the RPC
+    # hosts below were simply ABSENT from LIMITS, so gate() (this module's shared, proactive,
+    # cross-PROCESS budget -- see its own docstring) never covered them at all; rpc_pool.py's own
+    # pacing (find_v4_pool's 0.5s inter-chunk delay, _mark_failed's 60s cooldown) is PER-PROCESS
+    # and REACTIVE (only slows down after a failure), so several separate processes
+    # (local_runner.py, worker_fast_watch.py, scheduler.py, any test/verify script) calling
+    # rpc_call() at once had no shared coordination at all.
+    # rpc.nodeflare.app/robinhood/public: Nodeflare's own docs state a real, confirmed
+    # "1 request/10s per-IP" limit = 6/min -- the ONLY one of these 4 hosts with any documented
+    # numeric limit found (checked Nodeflare's docs directly).
+    # rpc.mainnet.chain.robinhood.com, mainnet.base.org, base-rpc.publicnode.com: checked Base's
+    # own docs (docs.base.org/base-chain/network-information/throughput-and-limits), PublicNode's
+    # docs, and Robinhood Chain's own docs (docs.robinhood.com/chain/connecting/#public-endpoints
+    # via dwellir.com/docs/robinhood) -- none states a specific numeric rate limit for these free
+    # public endpoints, only generic "rate-limited, not recommended/suitable for production"
+    # language. Per this file's own existing convention for an undocumented limit (madeonsol,
+    # fomo, stonk, helius, solana above all use None), these 3 are added as None (tracked-only,
+    # gate() no-ops for them) rather than inventing a number -- a wrong invented cap here could
+    # either throttle real trading unnecessarily or fail to prevent the real rate-limit problem.
+    "rpc.nodeflare.app": ("Nodeflare RPC (robinhood_chain fallback)", None, 6),
+    "rpc.mainnet.chain.robinhood.com": ("Robinhood Chain RPC (primary)", None, None),
+    "mainnet.base.org": ("Base RPC (official)", None, None),
+    "base-rpc.publicnode.com": ("Base RPC (PublicNode)", None, None),
 }
 
 

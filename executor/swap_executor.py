@@ -117,6 +117,48 @@ WETH_BASE = "0x4200000000000000000000000000000000000006"
 USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 BASE_CHAIN_ID = 8453
 
+# Added 3 Dec 2026 (Ali, real incident): the scanner (layers/layer0_scoring.py's
+# fetch_dexscreener_vol_liq) finds Base liquidity across ALL DEXs via Dexscreener's
+# token-pairs API and scores a coin well if ANY pool (V2, V3, or Aerodrome) is deep
+# enough -- but the real-buy/sell path below only ever queried ONE V2 router. A coin
+# that is real, liquid and well-scored can still have its liquidity sitting on V3 or
+# Aerodrome instead of that one V2 router, so the V2 getAmountsOut call reverts/fails
+# and the old code gave up outright with "could not get a real on-chain quote." Fix:
+# a narrow fallback chain, V2 -> V3 QuoterV2 -> Aerodrome, same safety floor as before
+# (never buy or sell without a REAL on-chain quote from one of the three) but no
+# longer blind to two of the three DEXs the scanner itself already considers liquid.
+#
+# Uniswap V3 QuoterV2 on Base mainnet (chain ID 8453). Cross-checked against TWO
+# independent sources, same "not one page taken on faith" bar every other router
+# address in this file uses:
+#   - Base's own official docs (docs.base.org/chain/contracts, "Base Mainnet" table)
+#   - Uniswap's own official docs (developers.uniswap.org/docs/protocols/v3/deployments/v3-base-deployments)
+# Both agree exactly on this address. UNTESTED against a live network, same honest
+# flag as every other new address in this file -- see this change's isolated logic
+# tests for what WAS verified (fallback wiring, not a live chain call).
+UNISWAP_V3_QUOTER_V2_BASE = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
+# V3 pools can exist at any of these standard fee tiers (in hundredths of a bip);
+# since the scanner doesn't tell us which tier a given token's pool uses, every
+# quote attempt below tries each tier in this order (lowest realistic tier for a
+# stable-ish pair first, highest/most-common-for-new-memecoins last) and uses the
+# first one that returns a real quote. Same four tiers Uniswap's own factory
+# supports on every chain, including Base -- not guessed, these are the only
+# tiers UniswapV3Factory.feeAmountTickSpacing recognizes.
+UNISWAP_V3_FEE_TIERS_BASE = (3000, 10000, 500, 100)
+# Aerodrome's Router on Base mainnet (Aerodrome is Base's dominant DEX, a Solidly
+# fork -- separate code path from Uniswap V2/V3 because its Router ABI uses a
+# Route[] struct array, not a plain address[] path). Cross-checked against TWO
+# independent sources:
+#   - Aerodrome's own GitHub contracts repo (github.com/aerodrome-finance/contracts README, deployment table)
+#   - A third-party integration doc citing the same address in real swapExactTokensForTokens calldata
+# Both agree exactly on this address. UNTESTED against a live network, same honest
+# flag as every other new address in this file.
+AERODROME_ROUTER_BASE = "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"
+# Aerodrome quotes/swaps need a PoolFactory address inside each Route struct (NOT
+# the Router address) -- this is Aerodrome's default/canonical factory on Base,
+# confirmed against the same GitHub contracts repo deployment table above.
+AERODROME_POOL_FACTORY_BASE = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
+
 # Added 14 Nov 2026 (Ali) after a real failed live RHC sell: a signed tx's gasPrice,
 # quoted from a bare eth_gasPrice snapshot moments earlier, came in ~0.65% BELOW the
 # chain's real base fee by the time it reached the node -- rejected outright with
@@ -805,6 +847,194 @@ def _base_get_amounts_out(router, amount_in: int, path: list) -> Optional[int]:
         return None
 
 
+# --- V3 QuoterV2 ABI fragment (Base). quoteExactInputSingle is NOT a view
+# function -- it reverts internally to compute its result and relies on the
+# caller using staticcall/eth_call -- but unlike RHC's V4 Quoter (see
+# _rhc_quote_exact_input_single's docstring), it returns ORDINARY ABI-encoded
+# return data through eth_call, not a revert-encoded custom error. Confirmed
+# against Uniswap's own official IQuoterV2 interface docs
+# (docs.uniswap.org/contracts/v3/reference/periphery/interfaces/IQuoterV2).
+UNISWAP_V3_QUOTER_V2_ABI = [
+    {
+        "name": "quoteExactInputSingle",
+        "type": "function",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {
+                "name": "params",
+                "type": "tuple",
+                "components": [
+                    {"name": "tokenIn", "type": "address"},
+                    {"name": "tokenOut", "type": "address"},
+                    {"name": "amountIn", "type": "uint256"},
+                    {"name": "fee", "type": "uint24"},
+                    {"name": "sqrtPriceLimitX96", "type": "uint160"},
+                ],
+            },
+        ],
+        "outputs": [
+            {"name": "amountOut", "type": "uint256"},
+            {"name": "sqrtPriceX96After", "type": "uint160"},
+            {"name": "initializedTicksCrossed", "type": "uint32"},
+            {"name": "gasEstimate", "type": "uint256"},
+        ],
+    },
+]
+
+# --- Aerodrome Router ABI fragment (Base). Aerodrome is a Solidly fork, so its
+# getAmountsOut/swap functions take a Route[] struct array (from, to, stable,
+# factory) instead of Uniswap V2's plain address[] path -- confirmed against
+# Aerodrome's own GitHub contracts repo (github.com/aerodrome-finance/contracts)
+# and a third-party integration doc citing the same struct shape in real calldata.
+AERODROME_ROUTER_ABI = [
+    {
+        "name": "getAmountsOut",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "amountIn", "type": "uint256"},
+            {
+                "name": "routes",
+                "type": "tuple[]",
+                "components": [
+                    {"name": "from", "type": "address"},
+                    {"name": "to", "type": "address"},
+                    {"name": "stable", "type": "bool"},
+                    {"name": "factory", "type": "address"},
+                ],
+            },
+        ],
+        "outputs": [{"name": "amounts", "type": "uint256[]"}],
+    },
+    {
+        "name": "swapExactTokensForTokens",
+        "type": "function",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "amountIn", "type": "uint256"},
+            {"name": "amountOutMin", "type": "uint256"},
+            {
+                "name": "routes",
+                "type": "tuple[]",
+                "components": [
+                    {"name": "from", "type": "address"},
+                    {"name": "to", "type": "address"},
+                    {"name": "stable", "type": "bool"},
+                    {"name": "factory", "type": "address"},
+                ],
+            },
+            {"name": "to", "type": "address"},
+            {"name": "deadline", "type": "uint256"},
+        ],
+        "outputs": [{"name": "amounts", "type": "uint256[]"}],
+    },
+]
+
+
+def _base_get_amounts_out_v3(amount_in: int, token_in: str, token_out: str) -> Optional[int]:
+    """Fallback quote #2 for Base real-buy/sell, added 3 Dec 2026 (Ali, real
+    incident -- see UNISWAP_V3_QUOTER_V2_BASE's docstring above for the full
+    reasoning). Tries Uniswap V3's QuoterV2 across every standard fee tier
+    (UNISWAP_V3_FEE_TIERS_BASE) until one returns a real quote, since the
+    scanner doesn't tell us which tier a given token's pool actually uses.
+    Returns None (never a guess) if every tier fails -- same contract as
+    _base_get_amounts_out: callers treat None as "no quote from this source,
+    try the next one / refuse."
+
+    Unlike RHC's V4 Quoter, QuoterV2's eth_call result is ORDINARY ABI-encoded
+    return data (see UNISWAP_V3_QUOTER_V2_ABI's comment) -- no revert-decoding
+    needed here, same decode pattern as the V2 getAmountsOut call above."""
+    from web3 import Web3  # type: ignore
+    w3 = Web3()
+    quoter = w3.eth.contract(address=Web3.to_checksum_address(UNISWAP_V3_QUOTER_V2_BASE),
+                              abi=UNISWAP_V3_QUOTER_V2_ABI)
+    for fee_tier in UNISWAP_V3_FEE_TIERS_BASE:
+        params = (Web3.to_checksum_address(token_in), Web3.to_checksum_address(token_out),
+                  amount_in, fee_tier, 0)
+        try:
+            calldata = _encode_router_call(quoter, "quoteExactInputSingle", [params])
+        except Exception:  # noqa: BLE001 -- bad ABI encode for this tier, try the next one
+            continue
+        result = rpc_call("base", "eth_call", [{"to": UNISWAP_V3_QUOTER_V2_BASE, "data": calldata}, "latest"])
+        if not result.get("ok"):
+            continue  # no pool at this fee tier (or a transient RPC issue) -- try the next tier
+        raw = result.get("result")
+        if not isinstance(raw, str) or not raw.startswith("0x") or len(raw) <= 2:
+            continue
+        try:
+            decoded = w3.codec.decode(["uint256", "uint160", "uint32", "uint256"], bytes.fromhex(raw[2:]))
+            amount_out = decoded[0]
+        except Exception:  # noqa: BLE001 -- malformed response for this tier, try the next one
+            continue
+        if amount_out and amount_out > 0:
+            return amount_out
+    return None  # no V3 pool at any standard fee tier returned a real quote
+
+
+def _base_get_amounts_out_aerodrome(amount_in: int, token_in: str, token_out: str) -> Optional[int]:
+    """Fallback quote #3 for Base real-buy/sell, added 3 Dec 2026 (Ali, real
+    incident -- see UNISWAP_V3_QUOTER_V2_BASE's docstring above for the full
+    reasoning). Tries Aerodrome's Router.getAmountsOut via a single-hop Route
+    (stable=False -- correct for a new/volatile memecoin pair, never a stable
+    pair; Aerodrome's stable pools are for correlated assets like USDC/USDbC,
+    not what this bot ever trades). Returns None (never a guess) on any
+    failure -- same contract as the other two quote helpers."""
+    from web3 import Web3  # type: ignore
+    w3 = Web3()
+    router = w3.eth.contract(address=Web3.to_checksum_address(AERODROME_ROUTER_BASE),
+                              abi=AERODROME_ROUTER_ABI)
+    route = (Web3.to_checksum_address(token_in), Web3.to_checksum_address(token_out),
+             False, Web3.to_checksum_address(AERODROME_POOL_FACTORY_BASE))
+    try:
+        calldata = _encode_router_call(router, "getAmountsOut", [amount_in, [route]])
+    except Exception:  # noqa: BLE001
+        return None
+    result = rpc_call("base", "eth_call", [{"to": AERODROME_ROUTER_BASE, "data": calldata}, "latest"])
+    if not result.get("ok"):
+        return None
+    raw = result.get("result")
+    if not isinstance(raw, str) or not raw.startswith("0x") or len(raw) <= 2:
+        return None
+    try:
+        decoded = w3.codec.decode(["uint256[]"], bytes.fromhex(raw[2:]))
+        amounts = decoded[0]
+        return amounts[-1] if amounts else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _base_get_amounts_out_any(router, amount_in: int, path: list) -> "tuple[Optional[int], Optional[str]]":
+    """Fallback chain for Base real-buy/sell quotes, added 3 Dec 2026 (Ali, real
+    incident -- see UNISWAP_V3_QUOTER_V2_BASE's docstring above for the full
+    reasoning). Tries, in order: (1) Uniswap V2 via the existing
+    _base_get_amounts_out (UNCHANGED behavior/call when V2 succeeds -- this is
+    step 1, not a replacement for it), (2) Uniswap V3's QuoterV2 across every
+    standard fee tier, (3) Aerodrome's Router. Returns (amount_out, source) on
+    the first success, or (None, None) if all three fail -- callers refuse the
+    trade outright on (None, None), exactly as the old V2-only code refused on
+    a bare None.
+
+    path must be a 2-element [token_in, token_out] list, same shape every
+    caller already builds for the V2 call -- this only ever quotes a single
+    direct hop, same as the V2 path it's extending."""
+    assert len(path) == 2, "_base_get_amounts_out_any only supports a direct 2-token hop"
+    token_in, token_out = path[0], path[1]
+
+    amount_out = _base_get_amounts_out(router, amount_in, path)
+    if amount_out:
+        return amount_out, "uniswap_v2"
+
+    amount_out = _base_get_amounts_out_v3(amount_in, token_in, token_out)
+    if amount_out:
+        return amount_out, "uniswap_v3"
+
+    amount_out = _base_get_amounts_out_aerodrome(amount_in, token_in, token_out)
+    if amount_out:
+        return amount_out, "aerodrome"
+
+    return None, None
+
+
 def execute_buy_base(token_address: str, usd_amount: float) -> ExecutionResult:
     """Real Uniswap V2 buy on Base, built 3 Nov 2026 directly on execute_buy_bsc's
     proven pattern -- both are standard Uniswap-V2-family EVM chains, so this is
@@ -848,10 +1078,18 @@ def execute_buy_base(token_address: str, usd_amount: float) -> ExecutionResult:
     router = w3.eth.contract(address=router_addr, abi=PANCAKE_ROUTER_ABI)
     weth_checksum = Web3.to_checksum_address(WETH_BASE)
 
-    amounts_out_min = _base_get_amounts_out(router, eth_amount_wei, [weth_checksum, token_checksum])
+    # 3 Dec 2026 (Ali, real incident): was a V2-only getAmountsOut call that gave up
+    # outright whenever that one router had no pool/quote for this token -- see
+    # _base_get_amounts_out_any's docstring. Falls back to V3 then Aerodrome before
+    # refusing; when V2 succeeds (the common case) this is byte-for-byte the same
+    # quote and the same refusal-on-None behavior as before.
+    amounts_out_min, quote_source = _base_get_amounts_out_any(router, eth_amount_wei, [weth_checksum, token_checksum])
     if amounts_out_min is None:
-        return ExecutionResult(False, "could not get a real on-chain quote for slippage protection -- "
+        return ExecutionResult(False, "could not get a real on-chain quote for slippage protection on Base "
+                                       "(tried Uniswap V2, Uniswap V3, and Aerodrome) -- "
                                        "refusing to buy with no amountOutMin floor")
+    if quote_source != "uniswap_v2":
+        print(f"[swap_executor] base buy: V2 quote unavailable -- used {quote_source} fallback quote instead", flush=True)
     amount_out_min = int(amounts_out_min * (1 - BASE_BUY_SLIPPAGE_TOLERANCE))
 
     deadline = int(__import__("time").time()) + 300
@@ -970,7 +1208,12 @@ def _sell_base(token_address: str, amount_tokens: float) -> ExecutionResult:
     # the sell outright if even the smallest size can't get a quote. Mirrors
     # RHC's sell path exactly (see swap_executor.py's robinhood_chain sell, ~line 1730).
     weth_checksum_sell = Web3.to_checksum_address(WETH_BASE)
-    eth_out_wei = _base_get_amounts_out(router, raw_amount, [token_checksum, weth_checksum_sell])
+    # 3 Dec 2026 (Ali, real incident): each quote attempt below (original size, then
+    # every shrink step) now tries V2 -> V3 -> Aerodrome via _base_get_amounts_out_any
+    # instead of V2 alone -- see that function's docstring. When V2 succeeds (the
+    # common case) this is byte-for-byte the same quote and the same shrink-retry
+    # behavior as before; quote_source is only used for the log line below.
+    eth_out_wei, quote_source = _base_get_amounts_out_any(router, raw_amount, [token_checksum, weth_checksum_sell])
     original_raw_amount = raw_amount
     _shrink_steps = [0.5, 0.25, 0.10, 0.05, 0.01]  # 50% -> 1% of original ask
     _shrink_idx = 0
@@ -982,17 +1225,21 @@ def _sell_base(token_address: str, amount_tokens: float) -> ExecutionResult:
             continue
         print(f"[swap_executor] base sell: no quote at {raw_amount} raw units -- "
               f"retrying quote at {shrink_fraction:.0%} of original ask ({shrunk_amount} raw units)", flush=True)
-        requoted = _base_get_amounts_out(router, shrunk_amount, [token_checksum, weth_checksum_sell])
+        requoted, requoted_source = _base_get_amounts_out_any(router, shrunk_amount, [token_checksum, weth_checksum_sell])
         if requoted:
             raw_amount = shrunk_amount
             eth_out_wei = requoted
+            quote_source = requoted_source
             print(f"[swap_executor] base sell: quote succeeded at {shrink_fraction:.0%} size -- "
                   f"selling {raw_amount} raw units instead of the original {original_raw_amount}", flush=True)
 
     if not eth_out_wei:
         return ExecutionResult(False, f"no real on-chain quote available even at the smallest tested size "
-                                       f"({_shrink_steps[-1]:.0%} of {original_raw_amount} raw units) -- "
+                                       f"({_shrink_steps[-1]:.0%} of {original_raw_amount} raw units), "
+                                       f"tried Uniswap V2, Uniswap V3, and Aerodrome at every size -- "
                                        f"refusing to send an unprotected (amount_out_min=0) swap")
+    if quote_source != "uniswap_v2":
+        print(f"[swap_executor] base sell: V2 quote unavailable -- used {quote_source} fallback quote instead", flush=True)
 
     amount_out_min = int(eth_out_wei * (1 - BASE_SELL_SLIPPAGE_TOLERANCE))
     filled_usd = None
