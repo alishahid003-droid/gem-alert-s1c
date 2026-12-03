@@ -1,0 +1,2 @@
+927b529 Revert 8 Nov confirmation-floor and compound swap-widening fixes -- made real results worse
+Mon Nov  9 07:22:41 UTC 2026

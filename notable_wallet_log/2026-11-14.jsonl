@@ -1,0 +1,3 @@
+{"t": "alert", "ts": 1794668631.886311, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "sym": "SOL 160", "hits": [{"owner": "Cfq1ts1iFr1eUWWBm8eFxUzm5R3YA3UvMZznwiShbgZt", "pct": 0.2786287477059971}], "names": ["Kimchi (@kimchi1x)"], "price": 0.003147}
+{"t": "outcome", "ts": 1794669658.251647, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 15, "mult": 0.9968}
+{"t": "outcome", "ts": 1794672334.4952798, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 0.9819}

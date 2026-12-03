@@ -1,0 +1,3 @@
+{"t": "alert", "ts": 1794161071.799366, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "sym": "", "hits": [{"owner": "Cfq1ts1iFr1eUWWBm8eFxUzm5R3YA3UvMZznwiShbgZt", "pct": 0.2783166651227633}], "names": ["Kimchi (@kimchi1x)"], "price": 0.003665}
+{"t": "outcome", "ts": 1794161986.6863637, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 15, "mult": 1.012}
+{"t": "outcome", "ts": 1794164745.8450718, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 1.0175}

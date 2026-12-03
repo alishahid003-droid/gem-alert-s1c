@@ -411,6 +411,10 @@ def entry_gate(chain: str, token: str, score_band: Optional[str],
     if not SCALPER_CONFIG.enabled:
         return ScalpDecision(False, "compound scalper disabled")
 
+    # 4 Dec 2026: deferred import (same pattern as the executor.sprint import below in
+    # this same function) -- avoids any top-level circular-import risk with books.py.
+    import executor.books as books_module
+
     pool = _get_pool()
     if pool.get("session_start_ts") is None and sprint_mode():
         pool = init_pool()          # sprint: turning SPRINT_MODE on IS the deliberate start
@@ -429,10 +433,27 @@ def entry_gate(chain: str, token: str, score_band: Optional[str],
     if session_expired(pool):
         return ScalpDecision(False, "session window elapsed -- pool stopped, awaiting review")
 
-    balance = pool.get("balance_usd")
+    # 4 Dec 2026 (Ali, explicit instruction -- "it should pick the real balance of my
+    # wallet rather than this figure... once the balance is going to grow, it should
+    # have a clear insight into that"): when compound is genuinely live-armed for a
+    # real chain, size off the real, live wallet balance (books.free_equity_real),
+    # never the self-tracked pool["balance_usd"] counter -- that counter only moves on
+    # buys/sells THIS module makes, so it drifts from reality whenever the wallet
+    # changes for any other reason (a stuck/lost position, manual funding, gas drift).
+    # Mirrors the exact real-vs-paper split executor/books.py's can_open() already uses
+    # for the real-money PERMISSION gate -- this is the matching fix for the SIZING math.
+    # Paper/non-live-armed sessions are untouched: they keep using the tracked counter
+    # below, so existing paper-mode behavior and tests are unaffected.
+    _live_armed = (SC_CASCADE_FUNDER in books_module._live_books_from_env()
+                   and chain in ("robinhood_chain", "base"))
+    if _live_armed:
+        balance = books_module.free_equity_real("compound")
+    else:
+        balance = pool.get("balance_usd")
     if balance is None or balance < SCALPER_CONFIG.floor_usd:
         return ScalpDecision(False, f"pool balance ${balance or 0:.2f} at/below floor "
-                                     f"(${SCALPER_CONFIG.floor_usd:.2f}) -- stopped")
+                                     f"(${SCALPER_CONFIG.floor_usd:.2f}) -- stopped"
+                                     + (" [real]" if _live_armed else ""))
 
     if pool.get("trades_this_session", 0) >= SCALPER_CONFIG.max_trades_per_session:
         return ScalpDecision(False, f"session trade cap reached ({SCALPER_CONFIG.max_trades_per_session})")

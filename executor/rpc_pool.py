@@ -1,9 +1,17 @@
 """
-Free, no-signup RPC pool with automatic failover, across ALL THREE chains
-this system trades on (Solana, BSC, Robinhood Chain) -- the real answer to
-"what happens when the free public RPC rate-limits us," without adding any
-paid RPC provider account (hard constraint, Ali, unchanged since Sept 22,
-2026).
+Free, no-signup RPC pool with automatic failover, across the chains this
+system actually trades on -- the real answer to "what happens when the free
+public RPC rate-limits us."
+
+4 Dec 2026 (Ali, explicit): the paragraph below records a Sept 22, 2026
+"no paid RPC provider account" constraint, which Ali explicitly superseded
+this same day -- system was still being built on Sept 22; now live with real
+money (go-live 4 Dec 2026). Real, free-tier signed-up accounts (Chainstack,
+Infura) are now authorized and have been added to the base/robinhood_chain
+pools below as deep fallback, behind the original free-anonymous endpoints.
+Original constraint, kept for history only (no longer in force):
+"without adding any paid RPC provider account (hard constraint, Ali,
+unchanged since Sept 22, 2026)."
 
 Problem this solves: a single public RPC endpoint is free but has no SLA
 and rate-limits under real load -- that pain is real and has hit other

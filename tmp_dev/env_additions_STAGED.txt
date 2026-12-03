@@ -1,0 +1,9 @@
+# --- Option 1 + Option 2 (Ali-approved, 9 Nov 2026) -- ADD to .env, do not deploy until confirmed ---
+# Option 1 (faster take-profit trims): full doubling on compound/sprint/core1.
+EARLY_TRIM_MULT=2.0
+# Option 1, scaled down for core2 only -- protects the moonshot carve-out (8x/20x rungs
+# are hard-coded in the code to always ignore this and sell at their original fraction).
+CORE2_EARLY_TRIM_MULT=1.5
+# Option 2 (liquidity-velocity early exit): applies to all 4 books. 0.5 = trigger on a
+# 50%+ liquidity drop in one 20s cycle, before the existing $500 dead-liquidity floor.
+LIQ_VELOCITY_DROP_PCT=0.5

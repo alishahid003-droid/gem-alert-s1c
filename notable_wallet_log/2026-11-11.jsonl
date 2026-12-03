@@ -1,0 +1,5 @@
+{"t": "outcome", "ts": 1794355726.6171145, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 1.0095}
+{"t": "outcome", "ts": 1794373750.2393398, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 360, "mult": 1.0124}
+{"t": "alert", "ts": 1794416891.5757468, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "sym": "Miu", "hits": [{"owner": "Cfq1ts1iFr1eUWWBm8eFxUzm5R3YA3UvMZznwiShbgZt", "pct": 0.2784572104909823}], "names": ["Kimchi (@kimchi1x)"], "price": 0.00362}
+{"t": "outcome", "ts": 1794417916.10746, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 15, "mult": 1.0}
+{"t": "outcome", "ts": 1794420660.386633, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 0.9881}

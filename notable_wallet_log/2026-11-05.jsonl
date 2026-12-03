@@ -1,0 +1,6 @@
+{"t": "alert", "ts": 1793889449.9493835, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "sym": "MORI", "hits": [{"owner": "Cfq1ts1iFr1eUWWBm8eFxUzm5R3YA3UvMZznwiShbgZt", "pct": 0.2781565689119729}], "names": ["Kimchi (@kimchi1x)"], "price": 0.004225}
+{"t": "outcome", "ts": 1793890369.1292872, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 15, "mult": 0.9851}
+{"t": "outcome", "ts": 1793893065.5476828, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 0.9498}
+{"t": "alert", "ts": 1793911404.4506989, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "sym": "bul", "hits": [{"owner": "Cfq1ts1iFr1eUWWBm8eFxUzm5R3YA3UvMZznwiShbgZt", "pct": 0.2781720387482477}], "names": ["Kimchi (@kimchi1x)"], "price": 0.004}
+{"t": "outcome", "ts": 1793912354.8341737, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 15, "mult": 0.9862}
+{"t": "outcome", "ts": 1793915025.0129704, "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", "horizon_min": 60, "mult": 0.994}
