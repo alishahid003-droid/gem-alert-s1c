@@ -510,6 +510,16 @@ def build_data() -> dict:
     _lap("readiness_report")
 
     feed = state.get_alert_feed(limit=150)
+    # 4 Dec 2026 (Ali, explicit instruction -- "I do not want any traces of any paper
+    # trading coinciding or conflicting with the real system... alert should not be
+    # coming up on the dashboard for me for paper trading Solana trade"): filter the
+    # dashboard feed down to the two real-money chains only. This is DISPLAY-ONLY --
+    # state.get_alert_feed() itself, scoring, and all real Stage1/Stage2/compound
+    # execution logic are completely untouched; Solana/BSC alerts are still scored
+    # and still feed real internal logic (deployer blacklist learning etc.), they
+    # just no longer render or trigger a browser notification on this dashboard.
+    REAL_MONEY_CHAINS = ("robinhood_chain", "base")
+    feed = [item for item in feed if item.get("chain") in REAL_MONEY_CHAINS]
     for item in feed:
         item["ago"] = _ago(item["ts"])
         item["ts_fmt"] = _fmt_ts(item["ts"])
