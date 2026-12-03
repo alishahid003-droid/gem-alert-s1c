@@ -47,6 +47,13 @@ GT_SLUGS = {"solana": "solana", "bsc": "bsc", "base": "base"}
 # strictly additive (one new append-only file, logs/candidate_eval.jsonl) and never read back by
 # any part of this bot.
 _CANDIDATE_EVAL_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "candidate_eval.jsonl")
+# 4 Dec 2026 (Ali, real incident -- the robinhood_chain young+weak-confirmation gate below
+# (added 30 Nov 2026) silently drops a coin with ZERO trace anywhere, which made it
+# impossible to measure how much real robinhood_chain volume it's actually cutting. Separate,
+# dedicated log file (NOT candidate_eval.jsonl) so this visibility addition can never alter
+# the meaning of the existing no-pop/win-rate analysis, which reads candidate_eval.jsonl as
+# "candidates that were evaluated", not "candidates that were rejected before evaluation".
+_RHC_GATE_REJECT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "rhc_young_weak_conf_rejected.jsonl")
 
 
 def _log_candidate_eval(p: dict, now: float, age_min: float, confirmations, lanes) -> None:
@@ -489,6 +496,25 @@ class Scanner:
         # found) rather than hardcoded, same convention as MC_RHC_MIN_AGE_MIN above, in case a
         # larger sample later shows this needs retiring too.
         if rhc and age_min < _f("MC_RHC_YOUNG_WEAK_CONF_AGE_MIN", 5.0) and len(conf) < _f("MC_RHC_YOUNG_WEAK_CONF_FLOOR", 5.0) and not _f("MC_RHC_YOUNG_WEAK_CONF_DISABLE", 0.0):
+            # 4 Dec 2026 (Ali, real incident): visibility-only addition -- logs every real
+            # rejection this gate makes to its OWN dedicated file (never candidate_eval.jsonl,
+            # see _RHC_GATE_REJECT_LOG comment above). Does not change the gate's decision in
+            # any way -- the return None below is completely unchanged; this only records that
+            # it happened, so the real current volume this gate cuts can finally be measured.
+            # Same pytest guard as _log_candidate_eval uses, for the same reason (never let a
+            # test run contaminate this real log).
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    os.makedirs(os.path.dirname(_RHC_GATE_REJECT_LOG), exist_ok=True)
+                    with open(_RHC_GATE_REJECT_LOG, "a", encoding="utf-8") as _f_log:
+                        _f_log.write(json.dumps({
+                            "ts": time.time(), "chain": p.get("chain"), "addr": p.get("addr"),
+                            "age_min": round(age_min, 2) if age_min is not None else None,
+                            "n_confirmations": len(conf), "confirmations": list(conf),
+                            "mcap": p.get("mcap"), "liq": p.get("liq"),
+                        }) + "\n")
+                except Exception:
+                    pass
             return None
         need = int(_f("MC_MIN_CONF_STONK" if p["src"] == "stonkfun" else "MC_MIN_CONF", 2 if p["src"] == "stonkfun" else 3))
         if len(conf) < need or (momentum and len(conf) < 4) or (big and len(conf) < 5):

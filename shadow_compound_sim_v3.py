@@ -592,9 +592,23 @@ def main():
 
             already = set(open_positions.keys()) | set(pending_closes.keys()) | seen
             new_cands = _new_candidates(last_cand_ts, already)
+            # 4 Dec 2026 (Ali, real incident -- base is getting 33.6% of its candidates opened
+            # as trades vs robinhood_chain's 1.4%, a 24x gap, despite robinhood_chain having MORE
+            # raw signal volume and MORE unique token addresses. Static log analysis ruled out
+            # lane-tagging, the seen-dedup set, the concurrent-position cap, and hold times as
+            # causes -- none explain the gap. TEMPORARY diagnostic only, no behavior change: logs
+            # every candidate this loop iteration actually sees, by chain, so the real drop point
+            # can be found live instead of guessed. Safe to remove once the cause is confirmed.
+            if new_cands:
+                from collections import Counter as _DiagCounter
+                _diag_chain_counts = _DiagCounter(c["chain"] for c in new_cands)
+                print(f"[shadow_diag] this cycle: {len(new_cands)} new candidates, "
+                      f"by chain: {dict(_diag_chain_counts)}", flush=True)
             for cand in new_cands:
                 last_cand_ts = max(last_cand_ts, cand["ts"])
                 if cand["chain"] not in slugs:
+                    print(f"[shadow_diag] DROPPED (chain not in slugs): chain={cand['chain']} "
+                          f"addr={cand['addr']} slugs_known={list(slugs.keys())}", flush=True)
                     continue
                 if eq_pool.paused:
                     _append_shadow({"event": "skip_drawdown_paused", "ts": now, "chain": cand["chain"],
@@ -609,12 +623,17 @@ def main():
                     continue
                 stake = eq_pool.next_stake(n_open_now=n_open_now, liquidity_usd=cand.get("liq"))
                 if stake <= 0.0:
+                    print(f"[shadow_diag] DROPPED (skip_no_capital): chain={cand['chain']} "
+                          f"addr={cand['addr']} equity={eq_pool.equity:.2f} "
+                          f"committed={eq_pool.committed_usd:.2f}", flush=True)
                     _append_shadow({"event": "skip_no_capital", "ts": now, "chain": cand["chain"],
                                      "addr": cand["addr"], "equity": eq_pool.equity,
                                      "committed_usd": eq_pool.committed_usd})
                     continue
                 pos = _make_pos(cand, now, stake)
                 if pos is None:
+                    print(f"[shadow_diag] DROPPED (ratio_rejected in _make_pos): "
+                          f"chain={cand['chain']} addr={cand['addr']}", flush=True)
                     # 30 Nov 2026: fresh-price ratio re-check rejected this candidate (mcap/liq
                     # moved past the proven 1.4x ceiling between scan and open). Capital was
                     # never committed (eq_pool.open_stake() hasn't run yet at this point), so
