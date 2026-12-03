@@ -48,13 +48,17 @@ echo ================================================================
 call run_shadow_sim_v3.bat
 
 echo.
-echo Waiting 20 seconds for everything to come up before checking status...
-REM 3 Dec 2026: 10s was sometimes too short for a cold Python start (imports,
-REM module init) to finish before the status/duplicate checks ran, showing a
-REM real, just-started process as "0 running" even though it came up fine a
-REM few seconds later. 20s gives real margin; the checks below only READ
-REM process state, so a longer wait costs time, never correctness.
-timeout /t 20 /nobreak > nul
+echo Waiting for all required processes to actually come up (real check, not a fixed sleep)...
+REM 4 Dec 2026 (Ali, real incident): even the 20s fixed sleep above was
+REM sometimes too short for a cold Python start, so the status/duplicate
+REM checks right after it reported real, just-started processes as
+REM "NOT STARTED" -- a false alarm that looked like a broken restart when
+REM the system was actually fine a few seconds later. Replaced with a real
+REM poll (wait_for_processes.ps1): it checks the actual Win32_Process list
+REM every 2s, up to 60s, and moves on the MOMENT all 4 are really alive --
+REM never waits longer than it has to, and never reports a false "not
+REM started" for a process that just needed a few more seconds to come up.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0wait_for_processes.ps1"
 
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0check_status.ps1"
