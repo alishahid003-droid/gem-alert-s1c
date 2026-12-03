@@ -232,6 +232,7 @@ class Scanner:
         momentum = bool(mcap and mcap > cap and chain == "solana"
                         and mcap <= _f("MC_MOMENTUM_MAX_MCAP_USD", 250_000))
         if not mcap or mcap < _f("MC_MIN_MCAP_USD", 3000) or (mcap > cap and not momentum and not big):
+            print(f"[multichain] filtered: min_mcap_floor chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq}", flush=True)
             return None
         # 29 Oct 2026 (Ali): "if any of these [smart wallet, dev reputation, verified virality]
         # should highlight for that particular coin ... that module should be working on this,
@@ -334,6 +335,7 @@ class Scanner:
         # better rate. Fail side (mcap<30k or biglaunch) stayed at 10.5% win / -$3,109.18 net on
         # n=114/82 coins -- the floor change is a real reclassification, not noise.
         if rhc and mcap < _f("MC_RHC_MIN_MCAP_USD", 30_000):
+            print(f"[multichain] filtered: rhc_mcap_floor chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq}", flush=True)
             return None
         # 31 Oct 2026 (Ali): combined the $30k floor above (still correct, re-confirmed on the
         # newest data too) with a NEW $50k ceiling -- Ali's ask was "a combination... a slab...
@@ -349,6 +351,7 @@ class Scanner:
         # where that audit left off, now crossing into a real negative band. $30-50k (where
         # both the old and new data agree) stays open; only $50k+ is newly excluded.
         if rhc and mcap >= _f("MC_RHC_MAX_MCAP_USD_FLOOR", 50_000):
+            print(f"[multichain] filtered: mcap_ceiling chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq}", flush=True)
             return None
         # 28 Oct 2026 (Ali): asked to combine filters on robinhood_chain to push the >=50k
         # win rate higher. Within that >=50k slice (n=29), every mechanical confirmation is
@@ -363,6 +366,7 @@ class Scanner:
         # exclusion, not overfitting. No historical robinhood_chain trades exist above $100k
         # entry mcap, so a higher floor can't be tested further with this data.
         if rhc and big:
+            print(f"[multichain] filtered: biglaunch_exclusion chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq}", flush=True)
             return None
         # 26 Oct 2026: of tonight's catastrophic (<-75%) losses, 14 were real liquidity
         # drains (rug_liquidity/stop_loss, some within 40s of entry) that got through the
@@ -374,6 +378,7 @@ class Scanner:
         # tonight -- missing data never silently blocks a whole source, only a real thin
         # reading does.
         if liq is not None and liq < _f("MC_MIN_LIQ_USD", 4000):
+            print(f"[multichain] filtered: liq_floor chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq}", flush=True)
             return None
         # 11 Nov 2026 (Ali): compound's win rate had dropped from its genuine 61.3%-era
         # performance; investigation found the real cause was NOT the trim/exit logic
@@ -409,6 +414,7 @@ class Scanner:
         # (82.5% win rate, +$4,957.98 in compound alone) is completely untouched.
         if liq is not None and liq > 0 and mcap is not None:
             if (mcap / liq) >= _f("MC_MAX_MCAP_LIQ_RATIO", 1.4):
+                print(f"[multichain] filtered: mcap_liq_ratio chain={chain} addr={p.get('addr')} mcap={mcap} liq={liq} ratio={round(mcap/liq,3)}", flush=True)
                 return None
         created = p.get("created") or self.first[k][0]
         age_min = max(0.0, (now - created) / 60.0)

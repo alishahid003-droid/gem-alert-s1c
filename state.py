@@ -540,9 +540,12 @@ def _local_save_all(data: dict, path: str = None):
         for attempt in range(60):
             try:
                 os.replace(tmp, target)
+                if attempt > 0:
+                    print(f"[state] os.replace succeeded on retry (attempt {attempt + 1}/60) for {target!r}", flush=True)
                 break
             except PermissionError:
                 if attempt == 59:
+                    print(f"[state] os.replace FAILED after 60 retries (~12s) for {target!r} -- giving up, raising PermissionError", flush=True)
                     raise
                 time.sleep(_delay)
                 _delay = min(_delay * 1.15, 0.5)
