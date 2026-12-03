@@ -1,12 +1,22 @@
 # Duplicate/missing-process check for restart_everything.bat (3 Dec 2026, Claude).
-# Real .ps1 file -- same reasoning as stop_all.ps1's header comment: an inline
-# cmd -Command string with nested quotes and format operators broke with
-# "Unexpected token" parser errors when run through restart_everything.bat.
 #
-# Confirms exactly one of each real process is running after a restart --
-# catches both a silent duplicate ("I still see two local runner files
-# being run", a real incident from earlier today) and a process that failed
-# to start at all.
+# FIXED TWICE on 3 Dec 2026 (real bugs, both caught live on Ali's machine):
+#   Fix 1: matched "worker_fast_watch|run_fast_watch" etc against EVERY
+#     process's CommandLine -- but "cmd /c run_fast_watch.bat" (the launcher
+#     wrapper) and the real "python -u worker_fast_watch.py" it spawns are
+#     TWO processes for ONE real worker, both with a matching substring.
+#   Fix 2 (this version): narrowing the regex to require "python.*" in front
+#     still wasn't enough -- the cmd.exe wrapper's OWN CommandLine literally
+#     contains the text "python -u local_runner.py" inside its quoted
+#     start-command string (e.g. cmd /c "cd /d ... && python -u
+#     local_runner.py ..."), so "python.*local_runner\.py" still matched
+#     the wrapper too. Verified this by testing the exact real command-line
+#     strings before shipping this version, not by guessing again.
+#
+# Real fix: filter on Name = 'python.exe' FIRST (a cmd.exe wrapper's Name is
+# always 'cmd.exe', regardless of what text is inside its CommandLine), then
+# match the script name within that CommandLine. This structurally excludes
+# every wrapper, no regex cleverness needed.
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
@@ -17,14 +27,16 @@ Write-Host "================================================================"
 
 $patterns = [ordered]@{
     "local_runner" = "local_runner\.py"
-    "fast_watch"   = "worker_fast_watch|run_fast_watch"
+    "fast_watch"   = "worker_fast_watch\.py"
     "dashboard"    = "dashboard\.py"
     "shadow_sim"   = "shadow_compound_sim"
 }
 
+$pythonProcs = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' }
+
 $ok = $true
 foreach ($name in $patterns.Keys) {
-    $procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $patterns[$name] }
+    $procs = $pythonProcs | Where-Object { $_.CommandLine -match $patterns[$name] }
     $count = ($procs | Measure-Object).Count
     $label = $name.PadRight(12)
     if ($count -eq 1) {

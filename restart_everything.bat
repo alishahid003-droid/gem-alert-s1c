@@ -48,8 +48,13 @@ echo ================================================================
 call run_shadow_sim_v3.bat
 
 echo.
-echo Waiting 10 seconds for everything to come up before checking status...
-timeout /t 10 /nobreak > nul
+echo Waiting 20 seconds for everything to come up before checking status...
+REM 3 Dec 2026: 10s was sometimes too short for a cold Python start (imports,
+REM module init) to finish before the status/duplicate checks ran, showing a
+REM real, just-started process as "0 running" even though it came up fine a
+REM few seconds later. 20s gives real margin; the checks below only READ
+REM process state, so a longer wait costs time, never correctness.
+timeout /t 20 /nobreak > nul
 
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0check_status.ps1"
