@@ -101,12 +101,37 @@ RPC_ENDPOINT_POOLS = {
                                                         # used when the primary is cooling down/failing) rather
                                                         # than primary, since that limit would get hit immediately
                                                         # under real polling frequency if used as the main endpoint.
+        "https://robinhood-mainnet.core.chainstack.com/cab1c024e5cfeac8964c8decc2063749",  # ADDED 4 Dec 2026
+                                                        # (Ali, real incident -- both free-anonymous endpoints above
+                                                        # got rate-limited together under real live-trading poll
+                                                        # volume, confirmed via "all pool endpoints... failed or
+                                                        # rate-limited" in the real log): Ali's own real Chainstack
+                                                        # free Developer-plan account, Global Node, Robinhood Chain
+                                                        # Mainnet. 25 req/s, 3M req/month. Third in line -- only hit
+                                                        # once both free-anonymous endpoints above are cooling down.
+        "https://robinhood-mainnet.infura.io/v3/03529614cf8b4726ab60816773ce3a4e",  # ADDED 4 Dec 2026 (Ali,
+                                                        # same real incident as above): Ali's own real Infura free
+                                                        # Core-plan account. 3M credits/day, 500 credits/s -- the
+                                                        # highest-capacity endpoint in this pool by far. Kept LAST
+                                                        # so the two free-anonymous endpoints are always tried
+                                                        # first (they cost nothing and have served this chain fine
+                                                        # most of the time), with this as the deep fallback that
+                                                        # should essentially never itself be exhausted under this
+                                                        # bot's real polling volume.
     ],
     "base": [
         "https://mainnet.base.org",            # Base's own official public RPC (Coinbase/OP Stack) -- no signup.
                                                  # LIVE-VERIFIED 14 Nov 2026 (Ali): real eth_chainId call, 200, correct 0x2105.
         "https://base-rpc.publicnode.com",      # Allnodes -- same free public-RPC provider already confirmed healthy for Solana/BSC.
                                                  # LIVE-VERIFIED 14 Nov 2026 (Ali): real eth_chainId call, 200, correct 0x2105.
+        "https://base-mainnet.infura.io/v3/03529614cf8b4726ab60816773ce3a4e",  # ADDED 4 Dec 2026 (Ali, real
+                                                 # incident -- both free-anonymous endpoints above got rate-limited
+                                                 # together under real live-trading poll volume, confirmed directly
+                                                 # in the real log: 10+ distinct base tokens all refused the same
+                                                 # cycle with "could not get a real on-chain quote... tried Uniswap
+                                                 # V2, Uniswap V3, and Aerodrome"). Ali's own real Infura free
+                                                 # Core-plan account: 3M credits/day, 500 credits/s. Kept LAST so
+                                                 # the two free-anonymous endpoints are tried first.
     ],  # REMOVED 14 Nov 2026 (Ali, real test): base.llamarpc.com dropped -- live test returned
         # HTTP 525 (Cloudflare SSL handshake failure to the origin, HTML error body not JSON),
         # not a rate limit or transient blip. A dead endpoint left in the pool is worse than no
