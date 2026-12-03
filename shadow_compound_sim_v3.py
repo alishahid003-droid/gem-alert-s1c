@@ -156,7 +156,7 @@ class _ShadowEquity:
             self.paused = False
         return was_paused, self.paused, floor
 
-    def next_stake(self, n_open_now: int = 0):
+    def next_stake(self, n_open_now: int = 0, liquidity_usd=None):
         eq = self.equity
         if self.paused:
             return 0.0
@@ -192,6 +192,26 @@ class _ShadowEquity:
         base = eq * curve_pct
         room_left = max(0.0, eq * MAX_SHARE - self.committed_usd)
         stake = min(base, room_left)
+        # 3 Dec 2026 (Claude, Ali's profitability/real-vs-shadow question): mirrors the real
+        # system's books.stake_usd() liquidity-aware cap (LIQUIDITY_STAKE_CAP_RATIO, live in
+        # .env since 7 Nov, wired into multichain_sniper.py's real act() -> tier_stake_usd()
+        # call for every real trade). Shadow SIM already prices the cost of a thin-liquidity
+        # trade correctly via _cost_pct()/estimate_round_trip_cost_pct() at open time (confirmed:
+        # real cost_pct values 5.6%-20.6% already stored on every open event and already
+        # subtracted in _sell()'s proceeds calc) -- but until this change, nothing stopped the
+        # STAKE SIZE itself from being larger than the real system would ever allow into a thin
+        # pool. This closes that one real remaining gap, nothing else: same ratio (0.05, same
+        # .env-overridable env var), only ever TIGHTENS an already-computed stake, and is a
+        # complete no-op when liquidity_usd is None/0 (every call site that doesn't pass it is
+        # unaffected).
+        if liquidity_usd and liquidity_usd > 0:
+            import os
+            try:
+                _liq_cap_ratio = float(os.environ.get("LIQUIDITY_STAKE_CAP_RATIO", "0.05"))
+            except ValueError:
+                _liq_cap_ratio = 0.05
+            liq_cap = liquidity_usd * _liq_cap_ratio
+            stake = min(stake, liq_cap)
         if stake < STAKE_FLOOR_USD:
             return 0.0
         return round(stake, 2)
@@ -587,7 +607,7 @@ def main():
                                      "addr": cand["addr"], "n_open": n_open_now,
                                      "cap": MAX_CONCURRENT_POSITIONS})
                     continue
-                stake = eq_pool.next_stake(n_open_now=n_open_now)
+                stake = eq_pool.next_stake(n_open_now=n_open_now, liquidity_usd=cand.get("liq"))
                 if stake <= 0.0:
                     _append_shadow({"event": "skip_no_capital", "ts": now, "chain": cand["chain"],
                                      "addr": cand["addr"], "equity": eq_pool.equity,
