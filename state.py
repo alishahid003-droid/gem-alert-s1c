@@ -481,6 +481,18 @@ class StateShrinkGuardError(RuntimeError):
     overwrite."""
 
 
+class StateWriteExhausted(PermissionError):
+    """8 Dec 2026 (Claude): raised by _local_save_all() only after the os.replace() retry
+    window (see its own 29 Nov / 8 Dec comments) is exhausted TWICE in a row (~24s total of a
+    real external lock on the state file, e.g. AV scan / OneDrive sync on Ali's PC). A
+    PermissionError subclass on purpose: anything already written to catch a bare
+    PermissionError around a save call keeps working unchanged. The live on-disk file is left
+    untouched (same guarantee as StateShrinkGuardError above), and the in-memory _LOCAL_CACHE
+    is NOT updated for this write, since reads never trust the cache for correctness (see
+    _local_load_all's 6 Nov 2026 comment) and updating it here would make this process believe
+    an update that never actually reached disk."""
+
+
 def _shrink_guard_check(new_data: dict, path: str = None):
     target = path or LOCAL_STATE_FILE
     try:
@@ -536,19 +548,68 @@ def _local_save_all(data: dict, path: str = None):
         # whole poll-fast process (exit=1) instead of just skipping one write. Widened to a much
         # more patient window (up to ~12s total, backing off) since this is a transient external
         # lock, not data corruption -- still raises if genuinely stuck past that.
-        _delay = 0.05
-        for attempt in range(60):
+        #
+        # 8 Dec 2026 (Claude, real incident -- Ali's 3 open items after the Dec 2-4 funded loss):
+        # pulled the real fast_watch.log history and found one of the 7 real retry events on
+        # record succeeded on attempt 60/60 -- i.e. this already came within ~0.1-0.5s of
+        # exhausting the window and crashing the whole process for real, on a genuine, not
+        # hypothetical, run. A bigger number only pushes the same cliff out, it doesn't remove
+        # it, and nothing upstream of this function catches a bare PermissionError (same gap the
+        # 29 Nov fix already found), so exhausting it always took the entire process down with it
+        # -- fast_watch, poll-fast, or shadow sim alike, whichever one happened to be writing.
+        # Reads already never trust _LOCAL_CACHE for correctness (see the 6 Nov 2026 comment on
+        # _local_load_all) -- they always re-read the file fresh -- so a failed write must NOT
+        # update _LOCAL_CACHE: doing so would let this process believe an update it never actually
+        # put on disk, directly reintroducing the stale-cache bug the 6 Nov fix removed.
+        #
+        # Fix: one full extra attempt, from a fresh tempfile, after the first ~12s window is
+        # exhausted (an external lock outlasting 12s straight is rare; outlasting ~12s plus one
+        # more full pass is far rarer still, and the cost of one more attempt is negligible next
+        # to a full process crash-and-15s-restart). Only if that second pass also fails do we
+        # raise -- as a distinct StateWriteExhausted (still a PermissionError, so nothing that
+        # already catches PermissionError here needs to change) so a caller could choose to catch
+        # it narrowly later; today it still propagates and the .bat restart loop is the final
+        # safety net, same as before this fix, just reached far less often.
+        def _attempt_replace_window(tmp_path: str, target_path: str, max_attempts: int = 60) -> bool:
+            _delay = 0.05
+            for attempt in range(max_attempts):
+                try:
+                    os.replace(tmp_path, target_path)
+                    if attempt > 0:
+                        print(f"[state] os.replace succeeded on retry (attempt {attempt + 1}/{max_attempts}) "
+                              f"for {target_path!r}", flush=True)
+                    return True
+                except PermissionError:
+                    if attempt == max_attempts - 1:
+                        return False
+                    time.sleep(_delay)
+                    _delay = min(_delay * 1.15, 0.5)
+            return False
+
+        if not _attempt_replace_window(tmp, target):
+            print(f"[state] os.replace FAILED after 60 retries (~12s) for {target!r} -- "
+                  f"trying one more full window from a fresh tempfile before giving up", flush=True)
+            fd2, tmp2 = tempfile.mkstemp(prefix=".gem_state_", suffix=".tmp", dir=directory)
             try:
-                os.replace(tmp, target)
-                if attempt > 0:
-                    print(f"[state] os.replace succeeded on retry (attempt {attempt + 1}/60) for {target!r}", flush=True)
-                break
-            except PermissionError:
-                if attempt == 59:
-                    print(f"[state] os.replace FAILED after 60 retries (~12s) for {target!r} -- giving up, raising PermissionError", flush=True)
-                    raise
-                time.sleep(_delay)
-                _delay = min(_delay * 1.15, 0.5)
+                with os.fdopen(fd2, "w") as f2:
+                    json.dump(data, f2)
+                    f2.flush()
+                    os.fsync(f2.fileno())
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)  # first tempfile is now orphaned; the second one is in play
+                tmp = tmp2
+                if not _attempt_replace_window(tmp, target):
+                    print(f"[state] os.replace FAILED after a second full ~12s window for {target!r} "
+                          f"-- giving up, raising StateWriteExhausted", flush=True)
+                    raise StateWriteExhausted(
+                        f"{target!r} stayed locked across two full ~12s retry windows (~24s total)"
+                    )
+            except Exception:
+                # covers both: the json.dump/fsync above failing, and StateWriteExhausted raised
+                # just above -- tmp2 is orphaned (os.replace never consumed it) in either case.
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp2)
+                raise
     except Exception:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
