@@ -72,12 +72,12 @@ def hit_n(state, chain: str, pool: str, now: float = None, max_age: float = 3600
 
 
 def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: float = None,
-          learn_per_cycle: int = 1, watch_per_cycle: int = 3) -> dict:
+          learn_per_cycle: int = 1, watch_per_cycle: int = 1) -> dict:
     """fetch(slug, pool) -> trades json ; trending_fetch(slug) -> pools json. Few calls per cycle (GeckoTerminal 30/min is shared)."""
     now = now or time.time()
     # 7 Dec 2026 (Claude, Ali: "find the exact cause" -- real finding: multichain_sniper.py's
     # cycle-timing log showed evm_wallets.cycle() taking 133.5s of a 311s total cycle. This
-    # function makes up to 5 sequential GeckoTerminal calls per run (watch_per_cycle fetches +
+    # function made up to 5 sequential GeckoTerminal calls per run historically; watch_per_cycle cut 3->1 on 8 Dec 2026 (after live measurement showed 5+ independent callers sharing one rate-limited GeckoTerminal budget caused real cross-caller queueing, avg cycle 367.5s vs 45s target) so this now makes up to 2 calls per run (watch_per_cycle fetches +
     # 1 trending_fetch + up to learn_per_cycle more fetches), the same rate-limited API already
     # shown throwing 429s and 52s-latency spikes elsewhere tonight. Adds per-call timing to the
     # returned stats dict -- read-only, no call added/removed/reordered, no logic changed -- so
