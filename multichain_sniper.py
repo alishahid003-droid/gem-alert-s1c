@@ -995,21 +995,36 @@ def run_loop(stop: Optional[threading.Event] = None):
             _chain_fetch_times["_stonkfun_fetch"] = round(time.time() - _t_stonk_start, 2)
             now = time.time()
             _t_evm_start = time.time()
-            try:
-                import evm_wallets
-                from utils.http import get_json
-                from config import CONFIG
-                _b = CONFIG.geckoterminal_base_url
-                _evm_stats = evm_wallets.cycle(state, {c: s for c, s in slugs.items() if c != "solana"}, batches,
-                                  lambda sl, pool: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/pools/{pool}/trades")),
-                                  lambda sl: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/trending_pools")), now)
-                # 7 Dec 2026 (Claude): surface evm_wallets.cycle()'s own per-call timing (added
-                # there today) in this same cycle log, so the 133.5s lump-sum figure found live
-                # tonight breaks down into which specific GeckoTerminal call was slow -- read-only.
-                if isinstance(_evm_stats, dict) and _evm_stats.get("call_seconds"):
-                    _chain_fetch_times["_evm_wallets_calls"] = _evm_stats["call_seconds"]
-            except Exception:  # noqa: BLE001
-                traceback.print_exc()
+            # 7 Dec 2026 (Ali + Claude): the cycle-timing instrumentation above and in
+            # evm_wallets.cycle() itself (both added tonight) found this call alone costs ~113s
+            # of a ~300s cycle (36%), on the same rate-limited GeckoTerminal endpoint already
+            # showing 429s elsewhere. Real evidence check before touching this: the smart_wallet
+            # signal it powers has 8 all-time real trades (robinhood_chain only), 37.5% win,
+            # -$124.24 net -- thin, not yet profitable, but Ali's own earlier instruction was to
+            # keep it running so evidence keeps accumulating, not to remove it. Ali's decision
+            # tonight, given the now-measured real cost: throttle it to run every 4th cycle
+            # instead of every cycle (still runs on cycle 0, right after every restart, so it's
+            # never silently dark) -- same feature, same evidence-gathering, ~4x less GeckoTerminal
+            # load. Every skipped cycle still writes an explicit "_evm_wallets_skipped": true
+            # marker below so this never looks like silent data loss in the timing log.
+            if cycle % 4 == 0:
+                try:
+                    import evm_wallets
+                    from utils.http import get_json
+                    from config import CONFIG
+                    _b = CONFIG.geckoterminal_base_url
+                    _evm_stats = evm_wallets.cycle(state, {c: s for c, s in slugs.items() if c != "solana"}, batches,
+                                      lambda sl, pool: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/pools/{pool}/trades")),
+                                      lambda sl: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/trending_pools")), now)
+                    # 7 Dec 2026 (Claude): surface evm_wallets.cycle()'s own per-call timing (added
+                    # there today) in this same cycle log, so the 133.5s lump-sum figure found live
+                    # tonight breaks down into which specific GeckoTerminal call was slow -- read-only.
+                    if isinstance(_evm_stats, dict) and _evm_stats.get("call_seconds"):
+                        _chain_fetch_times["_evm_wallets_calls"] = _evm_stats["call_seconds"]
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
+            else:
+                _chain_fetch_times["_evm_wallets_skipped"] = True
             _chain_fetch_times["_evm_wallets_cycle"] = round(time.time() - _t_evm_start, 2)
             _t_batches_start = time.time()
             _slowest_candidate = {"addr": None, "chain": None, "seconds": 0.0}
