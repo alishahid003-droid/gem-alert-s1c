@@ -947,6 +947,10 @@ def run_loop(stop: Optional[threading.Event] = None):
     print(f"[multichain] sniper loop started (active: {active}; disabled: {', '.join(sorted(DISABLED_CHAINS)) or 'none'})", flush=True)
     while not (stop and stop.is_set()):
         t0 = time.time()
+        _chain_fetch_times = {}  # 7 Dec 2026 (Claude): initialized here, outside the try block,
+                                  # so the cycle-timing log below always has a value even if an
+                                  # exception happens before/during the per-chain fetch loop --
+                                  # never raises, never blocks the cycle, just an empty dict.
         try:
             if rhc is None and cycle % 15 == 0 and "robinhood_chain" not in DISABLED_CHAINS:
                 rhc = resolve_rhc()
@@ -956,8 +960,21 @@ def run_loop(stop: Optional[threading.Event] = None):
                 else:
                     print("[multichain] Robinhood chain not found on GeckoTerminal; set MC_RHC_SLUG", flush=True)
             batches = []
+            # 7 Dec 2026 (Claude, Ali: "no visibility into speed... smooth enough, quick enough"
+            # -- real finding: this per-chain scan loop is fully SEQUENTIAL (one chain's
+            # GeckoTerminal call, including any retry/DNS-fallback delay, finishes before the
+            # next chain's call even starts), and the loop's own cycle-pacing sleep at the
+            # bottom of run_loop() silently absorbs any slow chain into a shorter next-cycle
+            # sleep with zero logged visibility into which chain was slow or by how much. This
+            # adds real, per-chain timing + a per-cycle total, written to its own log -- READ
+            # ONLY, changes no scan/scoring/entry decision, so it can never affect which
+            # candidates are found or how act() behaves; it only makes an already-real latency
+            # source (one chain delaying the next within the same cycle) visible for the first
+            # time instead of silently invisible.
             for chain, slug in slugs.items():
+                _t_chain_start = time.time()
                 body = _gt_get(slug)
+                _chain_fetch_times[chain] = round(time.time() - _t_chain_start, 2)
                 batches += parse_pools(body, chain)
                 time.sleep(2.5)
             try:
@@ -997,6 +1014,25 @@ def run_loop(stop: Optional[threading.Event] = None):
                 book.save()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+        # 7 Dec 2026 (Claude, same real finding as above): logs the real total cycle duration
+        # and each chain's own fetch time, every cycle, to its own dedicated file -- never
+        # candidate_eval.jsonl or any file a live decision reads, so this can never alter
+        # scan/scoring/entry behavior, only make it visible. target_s is MC_POLL_S (default 45,
+        # the loop's own pacing target) so a slow cycle (e.g. robinhood_chain's GeckoTerminal
+        # call stalling/retrying/DNS-falling-back) is immediately visible as cycle_seconds
+        # exceeding target_s, with the per-chain breakdown showing exactly which chain caused it.
+        try:
+            _cycle_elapsed = round(time.time() - t0, 2)
+            os.makedirs("logs", exist_ok=True)
+            with open(os.path.join("logs", "scan_cycle_timing.jsonl"), "a", encoding="utf-8") as _ctf:
+                _ctf.write(json.dumps({
+                    "ts": time.time(), "cycle": cycle,
+                    "cycle_seconds": _cycle_elapsed,
+                    "target_seconds": _f("MC_POLL_S", 45),
+                    "chain_fetch_seconds": _chain_fetch_times,
+                }) + "\n")
+        except Exception:  # noqa: BLE001 -- logging must never affect the real scan loop
+            pass
         cycle += 1
         time.sleep(max(2.0, _f("MC_POLL_S", 45) - (time.time() - t0)))
 
