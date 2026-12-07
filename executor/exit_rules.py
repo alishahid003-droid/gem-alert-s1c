@@ -178,6 +178,47 @@ def _update_dead_pool_streak(chain: str, token: str, liquidity_usd: Optional[flo
     return streak
 
 
+def force_dead_pool_writeoff(chain: str, token: str, reason: str) -> dict:
+    """Standalone dead-pool write-off, usable even when NO price/liquidity
+    snapshot is available at all (added 4 Dec 2026, Claude, real incident:
+    4 real robinhood_chain buys went fully illiquid overnight and DexScreener
+    stopped returning ANY snapshot for them -- the old inline version of this
+    logic lived only inside check_and_exit(), which is never reached when
+    there's no snapshot to pass in. scheduler.py's position-mgmt loop now
+    calls this directly on a total snapshot failure, using its own
+    _update_dead_pool_streak()-driven counter, instead of that position
+    silently sitting open forever with zero visibility and zero write-off.
+    check_and_exit()'s own low-liquidity dead-pool branch now calls this
+    same function too, so there is exactly one write-off implementation."""
+    import executor.position_state as position_state
+    import executor.swap_executor as swap_executor
+    import executor.circuit_breaker as circuit_breaker
+
+    pos = position_state.get_position(chain, token)
+    if not pos or pos.get("status") != "open" or not pos.get("amount_tokens"):
+        return {"chain": chain, "token": token, "skipped": "nothing open to write off"}
+
+    decision = ExitDecision("exit_all", "dead_pool", reason=reason)
+    result = swap_executor.execute_sell(chain=chain, token_address=token,
+                                        amount_tokens=pos["amount_tokens"] * position_state.remaining_pct(chain, token),
+                                        reason=f"{decision.exit_type}: {decision.reason}")
+    if result.ok:
+        cost_basis = pos.get("total_usd") or 0
+        position_state.close_position(chain, token, reason=f"{decision.exit_type}: {decision.reason}",
+                                      exit_usd=result.filled_usd)
+        if result.filled_usd is not None:
+            circuit_breaker.record_trade_result(result.filled_usd - cost_basis)
+    else:
+        # Dead pool AND the sell itself failed (expected -- that's often exactly WHY
+        # it's dead): still record the write-off so the position doesn't sit open
+        # forever looking live when it genuinely cannot be sold. Marked distinctly so
+        # it's never confused with a real, successful exit at a real price.
+        position_state.close_position(chain, token,
+            reason=f"dead_pool_writeoff_unsold: {decision.reason} (sell attempt failed: {result.reason})",
+            exit_usd=0.0)
+    return {"chain": chain, "token": token, "decision": decision, "sell_result": result}
+
+
 def check_and_exit(chain: str, token: str, current_mcap: Optional[float],
                    liquidity_usd: Optional[float] = None, now_ts: Optional[float] = None) -> Optional[dict]:
     """Real-money application for an executor position (same shape as
@@ -203,30 +244,16 @@ def check_and_exit(chain: str, token: str, current_mcap: Optional[float],
     # checked BEFORE the normal price-based exit evaluation below, since a dead pool's
     # stale price can otherwise look perfectly fine to evaluate_exit(). Fires exit_all
     # only after dead_pool_confirm_polls() CONSECUTIVE confirmed-low readings.
+    # REFACTORED 4 Dec 2026 (Claude, real incident): extracted into force_dead_pool_writeoff()
+    # below so scheduler.py's position-mgmt loop can call the SAME write-off path directly for
+    # the "total snapshot failure" case (no liquidity_usd reading at all, not just a low one) --
+    # see that function's docstring for the real incident this closes.
     streak = _update_dead_pool_streak(chain, token, liquidity_usd)
     if streak >= dead_pool_confirm_polls():
-        decision = ExitDecision("exit_all", "dead_pool",
+        return force_dead_pool_writeoff(chain, token,
             reason=f"liquidity stayed under ${dead_pool_liquidity_floor_usd():,.0f} for "
                    f"{streak} consecutive polls -- writing off as dead/drained rather than "
                    f"waiting on a stale price (see COCORO/tinfoil#2, 14 Nov 2026)")
-        result = swap_executor.execute_sell(chain=chain, token_address=token,
-                                            amount_tokens=pos["amount_tokens"] * position_state.remaining_pct(chain, token),
-                                            reason=f"{decision.exit_type}: {decision.reason}")
-        if result.ok:
-            cost_basis = pos.get("total_usd") or 0
-            position_state.close_position(chain, token, reason=f"{decision.exit_type}: {decision.reason}",
-                                          exit_usd=result.filled_usd)
-            if result.filled_usd is not None:
-                circuit_breaker.record_trade_result(result.filled_usd - cost_basis)
-        else:
-            # Dead pool AND the sell itself failed (expected -- that's often exactly WHY
-            # it's dead): still record the write-off so the position doesn't sit open
-            # forever looking live when it genuinely cannot be sold. Marked distinctly so
-            # it's never confused with a real, successful exit at a real price.
-            position_state.close_position(chain, token,
-                reason=f"dead_pool_writeoff_unsold: {decision.reason} (sell attempt failed: {result.reason})",
-                exit_usd=0.0)
-        return {"chain": chain, "token": token, "decision": decision, "sell_result": result}
 
     peak = position_state.update_peak_mcap(chain, token, current_mcap)
     remaining = position_state.remaining_pct(chain, token)

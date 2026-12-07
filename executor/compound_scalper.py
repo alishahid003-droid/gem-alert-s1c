@@ -444,7 +444,7 @@ def entry_gate(chain: str, token: str, score_band: Optional[str],
     # for the real-money PERMISSION gate -- this is the matching fix for the SIZING math.
     # Paper/non-live-armed sessions are untouched: they keep using the tracked counter
     # below, so existing paper-mode behavior and tests are unaffected.
-    _live_armed = (SC_CASCADE_FUNDER in books_module._live_books_from_env()
+    _live_armed = (books_module.SC_CASCADE_FUNDER in books_module._live_books_from_env()
                    and chain in ("robinhood_chain", "base"))
     if _live_armed:
         balance = books_module.free_equity_real("compound")

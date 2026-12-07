@@ -1156,6 +1156,50 @@ def _send_post_alert_downgrade(token: str, chain: str, q: dict, dd: float, now: 
     return send_res
 
 
+POSITION_MGMT_VISIBILITY_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                             "logs", "position_mgmt_visibility.jsonl")
+
+
+def _log_position_mgmt_visibility(chain: str, token: str, pos: dict, snap: "dict | None",
+                                   note: str) -> None:
+    """ADDED 4 Dec 2026 (Claude, real incident -- Ali: "there is no visibility into this
+    execution cycle... I want ... each and everything ... pulled up"). One structured JSONL
+    row per open real position, EVERY position-mgmt tick (not just when something fires) --
+    current mcap/liquidity (or the fact a snapshot failed), entry mcap/price, distance to the
+    real stop-loss threshold (see exit_rules.stop_loss_pct()), peak mcap seen, and any
+    trim/exit already recorded on this position. Intentionally dumb and additive: this never
+    changes any decision, only records what the loop already knows at the moment it knows it,
+    so the dashboard (or a direct read of this file) can show the full real lifecycle of a
+    position without digging through five different log files after the fact -- the real gap
+    this closes, confirmed during the 4 Dec 2026 RAM/AI/BUFFVAULT/LEEWAY incident review."""
+    try:
+        import json
+        import executor.exit_rules as _er
+        entry_mcap = pos.get("entry_mcap") or pos.get("stages", {}).get("compound_real", {}).get("entry_mcap")
+        row = {
+            "ts": time.time(),
+            "chain": chain,
+            "token": token,
+            "note": note,
+            "entry_mcap": entry_mcap,
+            "current_mcap": (snap or {}).get("mcap_usd"),
+            "current_liquidity_usd": (snap or {}).get("liquidity_usd"),
+            "peak_mcap": pos.get("peak_mcap"),
+            "stop_loss_pct": _er.stop_loss_pct(),
+            "stop_loss_trigger_mcap": (entry_mcap * (1 - _er.stop_loss_pct())) if entry_mcap else None,
+            "total_usd_in": pos.get("total_usd"),
+            "amount_tokens": pos.get("amount_tokens"),
+            "status": pos.get("status"),
+            "moonbag_trims": pos.get("moonbag_trims"),
+            "breakeven_locked": pos.get("breakeven_locked"),
+        }
+        os.makedirs(os.path.dirname(POSITION_MGMT_VISIBILITY_LOG), exist_ok=True)
+        with open(POSITION_MGMT_VISIBILITY_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
+        pass  # visibility logging must never itself break position management
+
+
 def _run_position_management_cycle() -> dict:
     """Closes a real, live gap found and fixed Sept 28 2026 (Ali: "you fix
     it live let the test run"). moonbag.check_and_trim and
@@ -1197,9 +1241,33 @@ def _run_position_management_cycle() -> dict:
 
         snap = _safe(fetch_dexscreener_snapshot, chain, token)
         if not (isinstance(snap, dict) and snap.get("mcap_usd") is not None):
+            # 4 Dec 2026 (Claude, real incident -- 4 real robinhood_chain buys overnight
+            # [RAM/AI/BUFFVAULT/LEEWAY] went fully illiquid and were NEVER re-evaluated
+            # again): a TOTAL snapshot failure (not just a low-liquidity reading) used to
+            # just `continue` here, silently, forever -- it never reached
+            # exit_rules._update_dead_pool_streak, so a position that goes fully
+            # unindexable (the single most common real rug pattern -- DexScreener
+            # typically stops pricing a pool once it's fully drained) could never trigger
+            # the EXISTING dead-pool write-off logic, and nothing was ever logged either.
+            # A real, live pool with any genuine liquidity is virtually always indexable,
+            # so treat total snapshot failure as a liquidity-floor breach for the
+            # dead-pool streak (same counter check_and_exit's own low-liquidity path
+            # already uses), and ALWAYS log it.
+            streak = _safe(exit_rules._update_dead_pool_streak, chain, token, 0.0)
+            streak = streak if isinstance(streak, int) else 0
+            _log_position_mgmt_visibility(chain, token, pos, snap=None,
+                                           note=f"snapshot unpriceable -- dead_pool_streak={streak}")
+            if streak >= exit_rules.dead_pool_confirm_polls():
+                _force_result = _safe(exit_rules.force_dead_pool_writeoff, chain, token,
+                                       reason=f"unpriceable for {streak} consecutive polls "
+                                              f"(no DexScreener snapshot at all, not just low "
+                                              f"liquidity) -- see 4 Dec 2026 incident comment above")
+                print(f"[position-mgmt:{chain}] FORCED DEAD-POOL WRITEOFF {token[:8]}: "
+                      f"{_force_result}")
             continue
         current_mcap = snap["mcap_usd"]
         current_liq = snap.get("liquidity_usd")
+        _log_position_mgmt_visibility(chain, token, pos, snap=snap, note="priced ok")
         # Nothing actually held (buy refused/failed, or execution off): no
         # trims, milestones or rug-sells to run. Live diagnostic Sept 30
         # found sell attempts on a coin that was never bought.
