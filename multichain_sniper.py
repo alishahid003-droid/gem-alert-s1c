@@ -971,12 +971,36 @@ def run_loop(stop: Optional[threading.Event] = None):
             # candidates are found or how act() behaves; it only makes an already-real latency
             # source (one chain delaying the next within the same cycle) visible for the first
             # time instead of silently invisible.
-            for chain, slug in slugs.items():
+            # 8 Dec 2026 (Claude, Ali: "real cycle time still over target, every chain's
+            # delay stacked sequentially on the next" -- real finding: even after tonight's
+            # evm_wallets/cap/max_wait fixes, THIS loop was still the single sequential
+            # bottleneck for cycles where evm_wallets was skipped: each chain's _gt_get() call
+            # (including any gate()-wait for the shared GeckoTerminal budget) had to fully
+            # finish, THEN a hardcoded 2.5s sleep ran, before the next chain's call even
+            # started -- so 3 chains each hitting a saturated moment could stack to 100s+ in
+            # one cycle just from this loop. api_budget.gate() is lock-protected and already
+            # built for real concurrent-caller contention (confirmed tonight via direct
+            # testing), so each chain's fetch is run on its own thread instead: every chain's
+            # gate()-wait now overlaps the others instead of stacking, and the fixed 2.5s
+            # per-chain sleep (which only ever existed to space out what used to be sequential
+            # calls) is removed since concurrent calls no longer need it. Nothing about WHICH
+            # candidates are found or how they are scored/acted on changes -- parse_pools() is
+            # a pure function with no shared state, so running it per-thread is safe; this only
+            # changes how long the real system takes to finish gathering them.
+            _chain_bodies = {}
+            def _fetch_one_chain(chain, slug):
                 _t_chain_start = time.time()
                 body = _gt_get(slug)
                 _chain_fetch_times[chain] = round(time.time() - _t_chain_start, 2)
-                batches += parse_pools(body, chain)
-                time.sleep(2.5)
+                _chain_bodies[chain] = body
+            _chain_threads = [threading.Thread(target=_fetch_one_chain, args=(c, s), daemon=True)
+                              for c, s in slugs.items()]
+            for th in _chain_threads:
+                th.start()
+            for th in _chain_threads:
+                th.join()
+            for chain in slugs:
+                batches += parse_pools(_chain_bodies.get(chain), chain)
             _t_stonk_start = time.time()
             try:
                 from layers.layer0c_stonkfun_scoring import fetch_new_stonkfun_tokens
