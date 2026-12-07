@@ -160,6 +160,33 @@ def _dead_pool_streak_key(chain: str, token: str) -> str:
     return f"exec_dead_pool_streak:{chain}:{token}"
 
 
+def _unsellable_streak_key(chain: str, token: str) -> str:
+    return f"exec_unsellable_streak:{chain}:{token}"
+
+
+def _update_unsellable_streak(chain: str, token: str, sold_ok: bool) -> int:
+    """8 Dec 2026 (Claude, real incident -- robinhood_chain token 0x7df59d, Dec 2-4 2026):
+    check_and_exit() correctly fired exit_all (time_stop) every single poll for 246+
+    consecutive minutes, and swap_executor.execute_sell() correctly refused to force an
+    unprotected sell when the pool genuinely had NotEnoughLiquidity at every size down to
+    1% of the position (that refusal itself is correct -- see swap_executor's own 14 Nov
+    2026 incident comment on why a blind sell is worse than no sell). But nothing ever
+    gave up on a position that keeps failing to sell: it just sat open, re-attempting and
+    re-failing the same sell forever, with no final write-off the way the dead_pool
+    (liquidity-based) path already has. This mirrors _update_dead_pool_streak() exactly,
+    but counts CONSECUTIVE FAILED SELL ATTEMPTS on a decision that was not 'hold', not
+    liquidity readings -- so it catches a pool that still reports a liquidity number (and
+    never trips the dead_pool streak) but genuinely cannot be sold into on-chain."""
+    import state
+    key = _unsellable_streak_key(chain, token)
+    if sold_ok:
+        state.set_value(key, 0)
+        return 0
+    streak = int(state.get_value(key) or 0) + 1
+    state.set_value(key, streak)
+    return streak
+
+
 def _update_dead_pool_streak(chain: str, token: str, liquidity_usd: Optional[float]) -> int:
     """Returns the CURRENT consecutive-below-floor streak after accounting
     for this poll's reading. A None/missing reading is skipped entirely --
@@ -280,4 +307,22 @@ def check_and_exit(chain: str, token: str, current_mcap: Optional[float],
                 position_state.mark_breakeven_locked(chain, token, pct)
         if result.filled_usd is not None:
             circuit_breaker.record_trade_result(result.filled_usd - cost_basis)
+        _update_unsellable_streak(chain, token, sold_ok=True)
+    elif decision.action == "exit_all":
+        # 8 Dec 2026 (Claude, real incident -- see _update_unsellable_streak()'s docstring):
+        # the exit decision correctly fired but the real on-chain sell genuinely failed (no
+        # quote at any tested size). Without this, the position just sits open and re-fires
+        # the exact same failing sell every poll, forever, with zero final resolution -- this
+        # is precisely what happened to 0x7df59d for 246+ minutes on Dec 2-4 2026. After
+        # dead_pool_confirm_polls() CONSECUTIVE failed real sell attempts on an exit_all
+        # decision, force the same write-off path the liquidity-based dead-pool check already
+        # uses, so the position is marked closed (unsold, $0 realized) instead of silently
+        # looping forever. A sell_partial failure does NOT count here -- only a full exit_all
+        # failure means the position truly cannot be exited at all.
+        streak = _update_unsellable_streak(chain, token, sold_ok=False)
+        if streak >= dead_pool_confirm_polls():
+            return force_dead_pool_writeoff(chain, token,
+                reason=f"{decision.exit_type} fired but the real sell failed {streak} consecutive "
+                       f"times ({result.reason}) -- pool cannot be sold into at any tested size, "
+                       f"writing off rather than looping forever (see 8 Dec 2026 incident comment)")
     return {"chain": chain, "token": token, "decision": decision, "sell_result": result}
