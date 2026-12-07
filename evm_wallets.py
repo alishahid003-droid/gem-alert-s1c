@@ -83,10 +83,23 @@ def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: floa
     # returned stats dict -- read-only, no call added/removed/reordered, no logic changed -- so
     # the caller's existing cycle-timing log can show exactly which of these calls are slow,
     # instead of the single lump-sum 133.5s figure it had before.
+    # 7 Dec 2026 (Claude, Ali: "add spacing inside evm_wallets.cycle()" -- real finding: the
+    # live api_calls log shows we're only at ~4-9 GeckoTerminal calls/min, well under their
+    # documented 30/min free-tier limit, yet ~23% of calls still 429 -- every single 429 was
+    # measured landing 0-4s after the previous call, every clean 200 had a 17s+ gap. Their free
+    # tier throttles burst/concurrency, not just the per-minute average. This function's own
+    # watch_fetch/trending_fetch/learn_fetch calls were the ones landing back-to-back with no
+    # gap at all (0.0s in several real logged cycles). Fix: a flat 3s sleep after each real call
+    # inside this function (skipped after the very last one, so no dead time with nothing after
+    # it) -- same call count, same logic, just spaced out enough to stop tripping their burst
+    # limiter. The main 3-chain fetch loop in multichain_sniper.py already has its own 2.5s
+    # sleep per chain and is untouched here.
+    _CALL_SPACING_SEC = 3.0
     st = {"learned": 0, "watched": 0, "call_seconds": []}
     # WATCH: freshest candidates that have a pool address
     fresh = sorted((c for c in candidates if c.get("pool") and c["chain"] in slugs), key=lambda c: -(c.get("created") or 0))
-    for c in fresh[:watch_per_cycle]:
+    watch_list = fresh[:watch_per_cycle]
+    for i, c in enumerate(watch_list):
         if not smart_set(state, c["chain"]):
             continue
         _t0 = time.time()
@@ -95,6 +108,7 @@ def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: floa
         if body:
             check_pool(state, c["chain"], c["pool"], parse_trades(body), now)
             st["watched"] += 1
+        time.sleep(_CALL_SPACING_SEC)
     # LEARN: one trending pool per cycle, rotating chains
     chains = sorted(slugs)
     if chains:
@@ -103,16 +117,18 @@ def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: floa
         tp = trending_fetch(slugs[chain])
         st["call_seconds"].append({"kind": "trending_fetch", "chain": chain, "seconds": round(time.time() - _t0, 2)})
         done = set(state.get_value(KEY_LEARNED) or [])
-        for pool in (tp or {}).get("data", []) or []:
+        _learn_pools = [p for p in ((tp or {}).get("data", []) or [])
+                        if (p.get("attributes") or {}).get("address")
+                        and f"{chain}|{(p.get('attributes') or {}).get('address')}" not in done][:max(0, learn_per_cycle)]
+        if _learn_pools:
+            time.sleep(_CALL_SPACING_SEC)
+        for j, pool in enumerate(_learn_pools):
             addr = (pool.get("attributes") or {}).get("address")
-            if not addr or f"{chain}|{addr}" in done:
-                continue
             _t0 = time.time()
             body = fetch(slugs[chain], addr)
             st["call_seconds"].append({"kind": "learn_fetch", "chain": chain, "seconds": round(time.time() - _t0, 2)})
             if body:
                 st["learned"] += learn_pool(state, chain, addr, parse_trades(body))
-            learn_per_cycle -= 1
-            if learn_per_cycle <= 0:
-                break
+            if j < len(_learn_pools) - 1:
+                time.sleep(_CALL_SPACING_SEC)
     return st
