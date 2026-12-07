@@ -710,6 +710,18 @@ def act(d: dict, now: Optional[float] = None) -> dict:
         # same coin. No-op for compound (books.EXPOSURE_CAP_BOOKS deliberately excludes it).
         stake = books.tier_stake_usd(lane, tier, d.get("mcap"), liquidity_usd=d.get("liq"),
                                       chain=d["chain"], addr=d["addr"]) if can else 0.0
+        # 7 Dec 2026 (Claude, Ali: "no visibility into why" -- real finding): can_open()'s own
+        # `reason` ("ok") was being reused as the refusal message whenever can=True but stake
+        # still came out 0.0 from tier_stake_usd() (book capacity/capital exhausted) or from the
+        # bsc/sprint weighting below -- a real base/robinhood_chain capital-exhaustion refusal
+        # was logging as "compound: ok", looking like an approval that silently did nothing.
+        # This tracks the REAL reason the stake is zero, separately from can_open()'s reason,
+        # and only overwrites `reason` for the final refused-list message if stake actually
+        # ends up zero -- a successful stake is completely unaffected.
+        if can and not stake:
+            reason = (f"{lane}: entry approved but book capacity/capital is exhausted for this "
+                      f"trade (tier_stake_usd returned $0 -- check compound/{d['chain']} free "
+                      f"equity, committed exposure, and liquidity cap)")
         # 31 Oct 2026 (Ali): removed robinhood_chain from this Oct-13-evidence downweight.
         # That 0.6x was based on a 5-trade, 0-win sample from BEFORE the 28 Oct fix to
         # layer14_revival's dead-on-arrival handling (robinhood_chain's actual problem back
@@ -723,7 +735,9 @@ def act(d: dict, now: Optional[float] = None) -> dict:
         if stake and d["chain"] == "bsc":
             mult = _f("MC_EVM_STAKE_MULT", 0.3)
             stake = round(stake * (mult or 0.3), 2)
-            stake = stake if stake >= 5.0 else 0.0
+            if stake < 5.0:
+                stake = 0.0
+                reason = f"{lane}: bsc downweight (MC_EVM_STAKE_MULT) shrank the stake below the $5 floor"
         # 30 Oct 2026 (Ali): per-chain sprint stake-weighting for the 72h/$20k flip attempt --
         # weight stakes toward chains with a REAL, currently-proven edge rather than treat every
         # qualifying chain equally. Checked live post-restart data before setting these (not a
@@ -739,9 +753,14 @@ def act(d: dict, now: Optional[float] = None) -> dict:
                         "base": _f("SPRINT_WEIGHT_BASE", 1.0), "bsc": _f("SPRINT_WEIGHT_BSC", 0.3),
                         "solana": _f("SPRINT_WEIGHT_SOLANA", 0.3)}.get(d["chain"], 1.0)
             stake = round(stake * sprint_w, 2)
-            stake = stake if stake >= 5.0 else 0.0
+            if stake < 5.0:
+                stake = 0.0
+                reason = f"{lane}: per-chain sprint weighting ({d['chain']}) shrank the stake below the $5 floor"
         if not stake:
-            refused.append(f"{lane}: {reason}")
+            # `reason` is either can_open()'s own "{lane}: ..." string (already prefixed) when
+            # can=False, or the zero-stake message just set above (also already prefixed) when
+            # can=True but stake came out 0 -- never double-prefix it here.
+            refused.append(reason if reason.startswith(f"{lane}:") else f"{lane}: {reason}")
             continue
         # 14 Nov 2026 (Ali, explicit instruction -- "I do not want paper traces... there should
         # be no paper trading at any point [for base/robinhood_chain]... it should reflect real
