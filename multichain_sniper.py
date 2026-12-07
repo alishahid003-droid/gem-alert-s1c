@@ -977,13 +977,24 @@ def run_loop(stop: Optional[threading.Event] = None):
                 _chain_fetch_times[chain] = round(time.time() - _t_chain_start, 2)
                 batches += parse_pools(body, chain)
                 time.sleep(2.5)
+            _t_stonk_start = time.time()
             try:
                 from layers.layer0c_stonkfun_scoring import fetch_new_stonkfun_tokens
                 r = fetch_new_stonkfun_tokens(50)
                 batches += parse_stonk((r.get("raw") or {}).get("json"))
             except Exception:  # noqa: BLE001
                 pass
+            # 7 Dec 2026 (Claude, Ali: "do the thing which you have just identified" -- real
+            # finding from the first cycle-timing data: total cycle time was 198-335s against a
+            # 45s target, but the per-chain GeckoTerminal fetches only accounted for ~50-80s of
+            # that. This adds timing for the remaining real candidates for where the rest of the
+            # time goes: the stonkfun fetch, evm_wallets.cycle() (on-chain wallet/trade lookups),
+            # and the per-candidate act()/evaluate() loop (with the single slowest candidate
+            # named, since one bad quote/RPC call can dominate an otherwise-fast loop) -- all
+            # read-only timing added to the same cycle log, no scan/scoring/entry logic changed.
+            _chain_fetch_times["_stonkfun_fetch"] = round(time.time() - _t_stonk_start, 2)
             now = time.time()
+            _t_evm_start = time.time()
             try:
                 import evm_wallets
                 from utils.http import get_json
@@ -994,7 +1005,11 @@ def run_loop(stop: Optional[threading.Event] = None):
                                   lambda sl: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/trending_pools")), now)
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
+            _chain_fetch_times["_evm_wallets_cycle"] = round(time.time() - _t_evm_start, 2)
+            _t_batches_start = time.time()
+            _slowest_candidate = {"addr": None, "chain": None, "seconds": 0.0}
             for p in batches:
+                _t_p_start = time.time()
                 if book is not None:
                     book.record(p, now)
                 d = sc.evaluate(p, now)
@@ -1007,6 +1022,12 @@ def run_loop(stop: Optional[threading.Event] = None):
                               d["addr"], f"mcap=${d['mcap']:,.0f} age={d['age_min']}m", d["confirmations"], res, flush=True)
                     except Exception:  # noqa: BLE001
                         pass
+                _p_elapsed = time.time() - _t_p_start
+                if _p_elapsed > _slowest_candidate["seconds"]:
+                    _slowest_candidate = {"addr": p.get("addr"), "chain": p.get("chain"), "seconds": round(_p_elapsed, 2)}
+            _chain_fetch_times["_batches_loop_total"] = round(time.time() - _t_batches_start, 2)
+            _chain_fetch_times["_batches_count"] = len(batches)
+            _chain_fetch_times["_slowest_candidate"] = _slowest_candidate
             if book is not None:
                 if cycle % 3 == 2:
                     book.revisit(gt_multi_fetch, slugs, now, max_batches=1)     # 1 API call per 3 cycles
