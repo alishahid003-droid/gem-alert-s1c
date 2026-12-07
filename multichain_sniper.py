@@ -1000,9 +1000,14 @@ def run_loop(stop: Optional[threading.Event] = None):
                 from utils.http import get_json
                 from config import CONFIG
                 _b = CONFIG.geckoterminal_base_url
-                evm_wallets.cycle(state, {c: s for c, s in slugs.items() if c != "solana"}, batches,
+                _evm_stats = evm_wallets.cycle(state, {c: s for c, s in slugs.items() if c != "solana"}, batches,
                                   lambda sl, pool: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/pools/{pool}/trades")),
                                   lambda sl: (lambda r: r.get("json") if r.get("ok") else None)(get_json(f"{_b}/networks/{sl}/trending_pools")), now)
+                # 7 Dec 2026 (Claude): surface evm_wallets.cycle()'s own per-call timing (added
+                # there today) in this same cycle log, so the 133.5s lump-sum figure found live
+                # tonight breaks down into which specific GeckoTerminal call was slow -- read-only.
+                if isinstance(_evm_stats, dict) and _evm_stats.get("call_seconds"):
+                    _chain_fetch_times["_evm_wallets_calls"] = _evm_stats["call_seconds"]
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
             _chain_fetch_times["_evm_wallets_cycle"] = round(time.time() - _t_evm_start, 2)

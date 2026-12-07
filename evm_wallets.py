@@ -75,13 +75,23 @@ def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: floa
           learn_per_cycle: int = 1, watch_per_cycle: int = 3) -> dict:
     """fetch(slug, pool) -> trades json ; trending_fetch(slug) -> pools json. Few calls per cycle (GeckoTerminal 30/min is shared)."""
     now = now or time.time()
-    st = {"learned": 0, "watched": 0}
+    # 7 Dec 2026 (Claude, Ali: "find the exact cause" -- real finding: multichain_sniper.py's
+    # cycle-timing log showed evm_wallets.cycle() taking 133.5s of a 311s total cycle. This
+    # function makes up to 5 sequential GeckoTerminal calls per run (watch_per_cycle fetches +
+    # 1 trending_fetch + up to learn_per_cycle more fetches), the same rate-limited API already
+    # shown throwing 429s and 52s-latency spikes elsewhere tonight. Adds per-call timing to the
+    # returned stats dict -- read-only, no call added/removed/reordered, no logic changed -- so
+    # the caller's existing cycle-timing log can show exactly which of these calls are slow,
+    # instead of the single lump-sum 133.5s figure it had before.
+    st = {"learned": 0, "watched": 0, "call_seconds": []}
     # WATCH: freshest candidates that have a pool address
     fresh = sorted((c for c in candidates if c.get("pool") and c["chain"] in slugs), key=lambda c: -(c.get("created") or 0))
     for c in fresh[:watch_per_cycle]:
         if not smart_set(state, c["chain"]):
             continue
+        _t0 = time.time()
         body = fetch(slugs[c["chain"]], c["pool"])
+        st["call_seconds"].append({"kind": "watch_fetch", "chain": c["chain"], "seconds": round(time.time() - _t0, 2)})
         if body:
             check_pool(state, c["chain"], c["pool"], parse_trades(body), now)
             st["watched"] += 1
@@ -89,13 +99,17 @@ def cycle(state, slugs: dict, candidates: list, fetch, trending_fetch, now: floa
     chains = sorted(slugs)
     if chains:
         chain = chains[int(now // 45) % len(chains)]
+        _t0 = time.time()
         tp = trending_fetch(slugs[chain])
+        st["call_seconds"].append({"kind": "trending_fetch", "chain": chain, "seconds": round(time.time() - _t0, 2)})
         done = set(state.get_value(KEY_LEARNED) or [])
         for pool in (tp or {}).get("data", []) or []:
             addr = (pool.get("attributes") or {}).get("address")
             if not addr or f"{chain}|{addr}" in done:
                 continue
+            _t0 = time.time()
             body = fetch(slugs[chain], addr)
+            st["call_seconds"].append({"kind": "learn_fetch", "chain": chain, "seconds": round(time.time() - _t0, 2)})
             if body:
                 st["learned"] += learn_pool(state, chain, addr, parse_trades(body))
             learn_per_cycle -= 1
