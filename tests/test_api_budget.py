@@ -7,7 +7,7 @@ def test_record_and_report(tmp_path, monkeypatch):
         api_budget.record("https://api.geckoterminal.com/api/v2/x", 200)
     api_budget.record("https://api.madeonsol.com/y", 429)
     rep = {r["api"]: r for r in api_budget.report()}
-    assert rep["GeckoTerminal"]["calls_today"] == 5 and rep["GeckoTerminal"]["per_minute_limit"] == 4
+    assert rep["GeckoTerminal"]["calls_today"] == 5 and rep["GeckoTerminal"]["per_minute_limit"] == 3  # updated 7 Dec 2026: cap lowered 4->3 (real gate cap 3->2) after live 429 measurement
     assert rep["MadeOnSol"]["http_429"] == 1 and "429" in rep["MadeOnSol"]["flag"]
 
 

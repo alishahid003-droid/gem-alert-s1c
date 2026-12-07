@@ -19,7 +19,21 @@ LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 # host fragment -> (label, per_day, per_minute)
 LIMITS = {
     "madeonsol": ("MadeOnSol", 200, None),
-    "geckoterminal": ("GeckoTerminal", None, 4),   # published 30/min; measured Oct 13 ~6/min succeeded, but by 13 Nov 2026 real-world ceiling had dropped further -- live traffic that day showed ~5 successes/min regardless of attempt rate (6-8/min attempts only burned 429s, 23% of the day's 5,696 calls wasted). Lowered to 4 so the gate (GATE_FRACTION=0.8 -> cap of 3) stays under the real ceiling with near-100% success instead of chasing a published limit the API doesn't actually honor from Ali's IP.
+    # 7 Dec 2026 (Ali + Claude, real live measurement tonight): gate() (this module's own
+    # cross-process limiter, built 8 Nov 2026, already correctly wired into every real caller --
+    # layer0_scoring.py, layer14_revival.py, multichain_sniper.py, evm_wallets.py all go through
+    # utils/http.get_json -> gate()) was admitting calls correctly, at or under its then-cap of 3,
+    # yet a LIVE measurement right now still showed ~4.2 real calls/min landing with ~23-48% 429s.
+    # Root cause isolated precisely: NOT a gate() bug or a coordination gap -- utils/http.py's own
+    # _request_with_429_retry() legitimately re-enters gate() on each of its own up-to-2 retries
+    # per logical get_json() call, so one logical call that 429s can show as multiple real
+    # api_calls log lines per one gate admission. The honest remaining fact: even a correctly
+    # enforced 3/min cross-process cap is still above what GeckoTerminal's real enforcement from
+    # this IP currently tolerates (this is the SAME pattern the 13 Nov cap-lowering below
+    # describes -- the real ceiling keeps dropping below the published number). Lowered 4 -> 3 so
+    # cap (GATE_FRACTION=0.8) becomes 2, the next conservative step down from tonight's measured
+    # real-world ceiling, not a guess.
+    "geckoterminal": ("GeckoTerminal", None, 3),   # published 30/min; measured Oct 13 ~6/min succeeded, but by 13 Nov 2026 real-world ceiling had dropped further -- live traffic that day showed ~5 successes/min regardless of attempt rate (6-8/min attempts only burned 429s, 23% of the day's 5,696 calls wasted). Lowered to 4 (cap=3) on 13 Nov; lowered again to 3 (cap=2) on 7 Dec 2026 after live measurement that night still showed 23-48% 429s even under the cap=3 gate -- see the long comment above this line for the full real-time diagnosis.
     "dexscreener": ("DexScreener", None, 300),
     "gopluslabs": ("GoPlus", None, 30),
     "birdeye": ("Birdeye", None, 60),
