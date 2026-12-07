@@ -2,6 +2,7 @@
 data source (a layer should degrade, not crash the whole poll cycle), and
 makes every call diagnosable when something is actually blocked at the
 network level (as opposed to the API just saying "no results")."""
+import socket
 import threading
 import time
 
@@ -56,6 +57,96 @@ def _get_session() -> requests.Session:
 class ApiUnreachable(Exception):
     """Raised only for genuine network-level failures (DNS, timeout, connection
     refused/blocked) -- NOT for ordinary HTTP error status codes."""
+
+
+# 7 Dec 2026 (Ali, real incident -- Dec 3-4 go-live night: 53 tracebacks in the real
+# window, 27 of them a bare DNS resolution failure against api.geckoterminal.com
+# specifically -- "Failed to resolve ... getaddrinfo failed" -- hitting robinhood_chain's
+# own discovery endpoint (networks/robinhood/pools) 8 times vs base's 4, both well after
+# the existing @retry(3 attempts, exponential backoff) in this file already ran and still
+# failed. Checked first whether a genuinely separate discovery PROVIDER exists to add as a
+# real fallback here: DexScreener has no chain-filtered new-pools/trending-pools equivalent
+# (confirmed against its own API reference -- only address-based lookups and one global,
+# chain-unfiltered feed), and Birdeye (already integrated elsewhere in this codebase) has
+# NO robinhood_chain mapping at all (see layers/layer0d_point_in_time.py's own
+# fetch_birdeye_ohlcv docstring) -- neither is a safe drop-in replacement for GeckoTerminal's
+# role, which covers both chains this bot trades. Since the real failure signature is DNS
+# resolution itself failing (not an HTTP error from GeckoTerminal's servers, which would be
+# a 4xx/5xx response, not getaddrinfo failing), the correct, narrow fix is a SECOND, more
+# reliable way to resolve ONE specific hostname when the system resolver fails on it --
+# not a different data provider. This resolves via Cloudflare's public DNS-over-HTTPS
+# (1.1.1.1, a different resolution PATH entirely from whatever local/ISP resolver just
+# failed), then retries the exact same request against the resolved IP with the correct
+# Host header and TLS SNI set so certificate validation still passes. Only ever engages
+# after requests' own connection attempt has already failed with a NameResolutionError --
+# a completely healthy DNS environment never calls this at all, and if the DoH lookup
+# itself fails too, the original error is re-raised unchanged (never swallowed, never
+# invents a result).
+_DOH_URL = "https://1.1.1.1/dns-query"
+
+
+def _resolve_via_doh(hostname: str, timeout: float = 5.0):
+    """Best-effort A-record lookup over DNS-over-HTTPS. Returns an IP string or None --
+    never raises; a failure here just means the original error gets re-raised unchanged
+    by the caller, exactly as if this fallback didn't exist."""
+    try:
+        resp = requests.get(
+            _DOH_URL,
+            params={"name": hostname, "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return None
+        data = resp.json()
+        for ans in data.get("Answer", []) or []:
+            if ans.get("type") == 1:  # A record
+                return ans.get("data")
+    except Exception:  # noqa: BLE001 -- this is itself a best-effort fallback path
+        return None
+    return None
+
+
+def _request_with_dns_fallback(method, url, headers=None, params=None, data=None, json=None, timeout=20):
+    """Retries ONE request against a DoH-resolved IP, with the correct Host header and TLS
+    SNI preserved, after a DNS resolution failure. Only called from inside the
+    NameResolutionError except clause below -- never on the normal/first-attempt path."""
+    from urllib.parse import urlsplit, urlunsplit
+    import urllib3
+
+    parts = urlsplit(url)
+    hostname = parts.hostname
+    if not hostname:
+        return None
+    ip = _resolve_via_doh(hostname)
+    if not ip:
+        return None
+    netloc = ip if not parts.port else f"{ip}:{parts.port}"
+    fallback_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    merged_headers = dict(headers or {})
+    merged_headers.setdefault("Host", hostname)
+    # Preserve TLS SNI/cert validation against the real hostname, not the raw IP, via
+    # urllib3's server_hostname support (requests exposes this through HTTPAdapter's
+    # pool kwargs is more invasive than this narrow fix needs -- a single low-level
+    # urllib3 PoolManager request with assert_hostname/server_hostname set is simpler
+    # and self-contained to this one fallback call).
+    with urllib3.PoolManager(
+        ca_certs=requests.certs.where(),
+        server_hostname=hostname,
+        assert_hostname=hostname,
+    ) as pm:
+        resp = pm.request(
+            method, fallback_url, headers=merged_headers, fields=params if method == "GET" else None,
+            body=data if data else None, timeout=timeout,
+        )
+        # Wrap into a requests.Response so every caller downstream (get_json/post_json,
+        # resp.ok/.json()/.content/.status_code/.headers/.url) keeps working unmodified.
+        r = requests.Response()
+        r.status_code = resp.status
+        r._content = resp.data
+        r.headers = requests.structures.CaseInsensitiveDict(resp.headers.items())
+        r.url = url  # report the ORIGINAL url to callers, not the raw-IP one
+        return r
 
 
 # 429-aware retry, added Sept 25 2026 per Ali's "polling calls should be well
@@ -159,7 +250,26 @@ def _request_with_429_retry(method, url, headers=None, params=None, data=None, j
             _ = resp.content
         except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
                 requests.exceptions.StreamConsumedError) as e:
-            raise ApiUnreachable(f"{method} {url} failed at network level: {e}") from e
+            # 7 Dec 2026 (Ali, real incident, see _resolve_via_doh/_request_with_dns_fallback
+            # docstrings above for the full reasoning): only a genuine DNS resolution failure
+            # (confirmed the real failure mode for 27 of 53 real tracebacks in the Dec 3-4
+            # window) gets this one extra attempt via a second resolver path -- a connection
+            # refused, a timeout, or any other ConnectionError is NOT retried here, since a
+            # different resolver can't fix a host that's genuinely unreachable or down.
+            if isinstance(e, requests.exceptions.ConnectionError) and "NameResolutionError" in str(e):
+                try:
+                    fallback_resp = _request_with_dns_fallback(
+                        method, url, headers=headers, params=params, data=data, json=json, timeout=timeout)
+                except Exception:  # noqa: BLE001 -- the fallback itself must never replace the
+                                    # original, real error with a new, harder-to-diagnose one
+                    fallback_resp = None
+                if fallback_resp is not None:
+                    resp = fallback_resp
+                    _ = resp.content
+                else:
+                    raise ApiUnreachable(f"{method} {url} failed at network level: {e}") from e
+            else:
+                raise ApiUnreachable(f"{method} {url} failed at network level: {e}") from e
         try:
             import api_budget          # per-API call ledger (Oct 13 2026): audit calls/day vs free-tier limits
             api_budget.record(url, resp.status_code)
