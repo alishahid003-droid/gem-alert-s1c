@@ -307,9 +307,23 @@ def _gate_admit(frag: str) -> None:
         pass
 
 
-def gate(url: str, max_wait: float = 25.0) -> None:
+def gate(url: str, max_wait: float = 75.0) -> None:
     """Block (up to max_wait s) while this API is at GATE_FRACTION of its per-minute limit. Never
-    raises. See the long comment above this function for the race this closes and how."""
+    raises. See the long comment above this function for the race this closes and how.
+
+    7 Dec 2026 (Ali + Claude, real live measurement tonight): max_wait was 25.0 -- raised to 75.0
+    after confirming precisely, with a live 8-thread concurrency test and live production
+    measurement, that the OS-level lock and admission math are both correct, but 25s often is not
+    long enough to find an open slot once the cap was lowered to 2/min (7 Dec, same session) under
+    real multi-caller demand (multichain_sniper.py's main loop, evm_wallets.cycle(),
+    layer16_catalyst_radar.py's 8-worker ThreadPoolExecutor, layer0_scoring.py's poll-fast path --
+    all independently calling gate() for the same shared GeckoTerminal slot). gate() is a DELAY,
+    not a hard block: once max_wait elapses it gives up and returns, and the caller proceeds
+    regardless of cap (deliberately, so a saturated gate can never hang a poll cycle forever) --
+    that fail-open path was firing often enough at 25s to explain the 429 rate not improving
+    after the cap was lowered. 75s gives real contention enough room to clear naturally (3-4 cap
+    cycles at 2/min) before falling back to fail-open, while still bounded so a genuinely stuck
+    gate can never freeze a cycle indefinitely."""
     try:
         from urllib.parse import urlparse
         host = (urlparse(url).netloc or "").lower()
