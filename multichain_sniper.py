@@ -1041,7 +1041,21 @@ def run_loop(stop: Optional[threading.Event] = None):
             # never silently dark) -- same feature, same evidence-gathering, ~4x less GeckoTerminal
             # load. Every skipped cycle still writes an explicit "_evm_wallets_skipped": true
             # marker below so this never looks like silent data loss in the timing log.
-            if cycle % 4 == 0:
+            # 8 Dec 2026 (Ali + Claude): DISABLED. Real post-deploy data today (25 post-restart
+            # cycles, after the gt_shared_cache fix that removed the paper-radar's competing
+            # GeckoTerminal calls) found evm_wallets.cycle() -- even already throttled to 1-in-4
+            # cycles on 7 Dec -- was still the dominant real cycle-time cost: in the 7 of 28
+            # cycles it ran, it consumed 14%-87% of that cycle's total time (e.g. 60.7s of 70.02s,
+            # 105.45s of 180.88s), and those cycles were consistently among the slowest in the
+            # whole sample. Its own real track record as of 8 Dec: 8 all-time real trades
+            # (robinhood_chain only), 37.5% win rate, -$124.24 net -- not yet profitable, and now
+            # confirmed to be the main thing slowing down the rest of real discovery on the same
+            # shared GeckoTerminal budget. Ali's decision: turn it off entirely rather than throttle
+            # further, since it is net-negative in its own right. Left as a commented block, not
+            # deleted, so it can be re-enabled (or revisited once signal evidence is reassessed)
+            # without rebuilding it from scratch. Every cycle now takes the same "skipped" path
+            # the old 3-in-4 throttle already used, so no cycle-log field changes shape.
+            if False:
                 try:
                     import evm_wallets
                     from utils.http import get_json
