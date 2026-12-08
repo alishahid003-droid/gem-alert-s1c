@@ -993,6 +993,16 @@ def run_loop(stop: Optional[threading.Event] = None):
                 body = _gt_get(slug)
                 _chain_fetch_times[chain] = round(time.time() - _t_chain_start, 2)
                 _chain_bodies[chain] = body
+                # 8 Dec 2026 (Claude): share this real, already-paid-for fetch with
+                # layer16_catalyst_radar.py (see gt_shared_cache.py's own docstring for the
+                # real finding behind this) -- adds zero new GeckoTerminal calls here, just
+                # publishes what this call already returned, so the radar's own periodic
+                # cycle can reuse it instead of re-fetching the same chain itself.
+                try:
+                    import gt_shared_cache
+                    gt_shared_cache.put(chain, body)
+                except Exception:  # noqa: BLE001
+                    pass
             _chain_threads = [threading.Thread(target=_fetch_one_chain, args=(c, s), daemon=True)
                               for c, s in slugs.items()]
             for th in _chain_threads:

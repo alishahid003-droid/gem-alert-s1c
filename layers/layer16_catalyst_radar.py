@@ -681,11 +681,31 @@ def _dex_batch(addresses: List[str]) -> Dict[str, dict]:
 
 def _gt_coins(chain: str) -> List[dict]:
     from layers.layer0_scoring import fetch_geckoterminal_new_pools, flatten_geckoterminal_pools
+    # 8 Dec 2026 (Claude, real finding): this radar is paper-trade/alert-only (this file's own
+    # run_cycle docstring: "Alerts + PAPER trades only -- never real orders"), yet it was
+    # independently re-calling GeckoTerminal for the same chains multichain_sniper.py's real
+    # discovery loop had just fetched seconds earlier, competing for the same small shared
+    # per-minute budget (confirmed last night to already sit at the server's real ceiling) and
+    # measurably slowing down real discovery. Try the shared cache first -- it holds whatever
+    # multichain_sniper.py's own real, already-paid-for fetch last returned for this chain, if
+    # recent enough (gt_shared_cache.py's own docstring has the full reasoning). Only make a
+    # real GeckoTerminal call of its own when there's nothing fresh to reuse (multichain_sniper
+    # hasn't run recently, or this chain isn't one it covers), so paper-only radar coverage
+    # never silently degrades -- it only stops wasting a real-money-discovery API slot when a
+    # free, equally-fresh answer already exists.
     try:
-        r = fetch_geckoterminal_new_pools(chain)
+        import gt_shared_cache
+        cached = gt_shared_cache.get(chain)
     except Exception:  # noqa: BLE001
-        return []
-    gt = r.get("json") if isinstance(r, dict) and "json" in r else r
+        cached = None
+    if cached is not None:
+        gt = cached
+    else:
+        try:
+            r = fetch_geckoterminal_new_pools(chain)
+        except Exception:  # noqa: BLE001
+            return []
+        gt = r.get("json") if isinstance(r, dict) and "json" in r else r
     items = flatten_geckoterminal_pools(gt)
     for it in items:
         it["chain"] = chain
