@@ -133,7 +133,16 @@ RHC_CANDIDATES = ("robinhood-chain", "robinhood", "robinhood_chain")
 # OWN solana path never had an equivalent gate and was costing -$17,404.56 (972 trades, 12.1%
 # win) unfiltered into every module. See the gate's own comment a few lines below for the full
 # audit.
-DISABLED_CHAINS = {c.strip() for c in os.environ.get("MC_DISABLED_CHAINS", "bsc").split(",") if c.strip()}
+# 8 Dec 2026 (Ali, explicit instruction): real execution restricted to base + robinhood_chain
+# only -- no solana in the real loop's calls, cycle, or execution. Safe to add here: solana real
+# TRADING in this file was already blocked (MC_SOLANA_ENABLED default 0, see the gate a few lines
+# below and its full audit above -- solana's own real history here was -$17,404.56, 972 trades,
+# 12.1% win, already fully gated off from acting). This only stops POLLING solana (the GT fetch
+# in run_loop's slugs dict), which was pure wasted GeckoTerminal call volume on an already
+# trade-disabled chain, competing with base/robinhood_chain for the same already-at-ceiling
+# budget. layer17_early_entry.py's own solana pipeline is confirmed separate (no import of this
+# file or GT_SLUGS) and is unaffected by this change.
+DISABLED_CHAINS = {c.strip() for c in os.environ.get("MC_DISABLED_CHAINS", "bsc,solana").split(",") if c.strip()}
 # 9 Nov 2026 (Claude, dead-on-arrival guard -- see act()'s own comment for the full incident
 # review): scoped to the chains the real incidents happened on. robinhood_chain already has
 # fetch_dexscreener_batch's GT fallback (e55d07a, 27 Oct) -- that fix alone did NOT fully close

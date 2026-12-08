@@ -372,16 +372,24 @@ def test_tier_of():
     assert m.tier_of(["a", "b", "c", "d", "e", "f"]) == "standard"
 
 
-def test_disabled_chains_default_excludes_bsc():
+def test_disabled_chains_default_excludes_bsc_and_solana():
     """28 Oct 2026 (Ali): bsc stays disabled -- flat 0% win rate all-time (37/37 losses,
     -$1,073.49), no filtered slice found anywhere in this audit that flips it. base was
     re-enabled the same day once a real chain-specific gate was found (growth+volume,
     91.7% win/+$493.02 net, see test_base_requires_growth_and_volume) and robinhood_chain
-    the same day prior (GeckoTerminal fallback fix + its own mcap-floor gate)."""
-    assert m.DISABLED_CHAINS == {"bsc"}
+    the same day prior (GeckoTerminal fallback fix + its own mcap-floor gate).
+
+    8 Dec 2026 (Ali, explicit instruction): solana added to the default-disabled set too --
+    real execution restricted to base + robinhood_chain only. Solana real TRADING in this file
+    was already blocked (MC_SOLANA_ENABLED default 0, -$17,404.56 all-time, 972 trades, 12.1%
+    win), so this only stops POLLING it (wasted GeckoTerminal call volume on an already
+    trade-disabled chain, competing with base/robinhood_chain for the same at-ceiling budget).
+    layer17_early_entry.py's own solana pipeline is a separate module (no import of this file
+    or GT_SLUGS) and is unaffected."""
+    assert m.DISABLED_CHAINS == {"bsc", "solana"}
     # robinhood_chain is resolved dynamically at runtime (resolve_rhc()), not in GT_SLUGS.
     slugs = {c: s for c, s in m.GT_SLUGS.items() if c not in m.DISABLED_CHAINS}
-    assert slugs == {"solana": "solana", "base": "base"}
+    assert slugs == {"base": "base"}
 
 
 def test_disabled_chains_env_override(monkeypatch):
