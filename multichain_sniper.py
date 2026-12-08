@@ -982,12 +982,40 @@ def run_loop(stop: Optional[threading.Event] = None):
         book = None
     active = ", ".join(sorted(slugs)) or "none"
     print(f"[multichain] sniper loop started (active: {active}; disabled: {', '.join(sorted(DISABLED_CHAINS)) or 'none'})", flush=True)
+    # 9 Dec 2026 (Ali, real incident): a cycle logged 7723s today (confirmed by Ali: the machine
+    # was asleep). Read-only detector, no behavior change -- _prev_cycle_wall/_prev_cycle_mono
+    # track the previous cycle's end on a wall clock and a monotonic clock. NOTE: on most Windows
+    # configurations time.monotonic() keeps advancing during sleep/suspend (it rides a hardware
+    # timer), so this does NOT reliably tell "machine was asleep" apart from "a real network/code
+    # stall while awake" -- both clocks will usually show the same large gap either way. What it
+    # DOES do reliably: flag any cycle-to-cycle gap far past the normal poll pace, with the exact
+    # gap length, right at the point it happens -- so a mystery multi-hour cycle gets a clear,
+    # timestamped note in the log instead of just an inflated cycle_seconds number to puzzle over.
+    _prev_cycle_wall = None
+    _prev_cycle_mono = None
     while not (stop and stop.is_set()):
         t0 = time.time()
+        _t0_mono = time.monotonic()
+        _sleep_gap_seconds = None
+        if _prev_cycle_wall is not None:
+            _wall_gap = t0 - _prev_cycle_wall
+            _mono_gap = _t0_mono - _prev_cycle_mono
+            _expected_gap = _f("MC_POLL_S", 45) + 30.0  # generous slack over the normal poll pace
+            if _wall_gap > _expected_gap and _mono_gap > _expected_gap:
+                # both clocks agree real time passed without the loop running -- likely sleep/
+                # suspend (monotonic clock also stops advancing while the OS is suspended), but
+                # could also be a genuine stuck call from the previous cycle; either way, flag it
+                # plainly instead of letting it silently inflate the next cycle_seconds reading.
+                _sleep_gap_seconds = round(_wall_gap, 1)
+                print(f"[multichain][sleep_wake] gap of {_sleep_gap_seconds}s since last cycle ended "
+                      f"(expected ~{_expected_gap:.0f}s) -- machine likely slept/suspended, or a prior "
+                      f"call stalled; this is diagnostic only, no action taken", flush=True)
         _chain_fetch_times = {}  # 7 Dec 2026 (Claude): initialized here, outside the try block,
                                   # so the cycle-timing log below always has a value even if an
                                   # exception happens before/during the per-chain fetch loop --
                                   # never raises, never blocks the cycle, just an empty dict.
+        if _sleep_gap_seconds is not None:
+            _chain_fetch_times["_sleep_wake_gap_seconds"] = _sleep_gap_seconds
         try:
             if rhc is None and cycle % 15 == 0 and "robinhood_chain" not in DISABLED_CHAINS:
                 rhc = resolve_rhc()
@@ -1159,6 +1187,8 @@ def run_loop(stop: Optional[threading.Event] = None):
                 }) + "\n")
         except Exception:  # noqa: BLE001 -- logging must never affect the real scan loop
             pass
+        _prev_cycle_wall = time.time()
+        _prev_cycle_mono = time.monotonic()
         cycle += 1
         time.sleep(max(2.0, _f("MC_POLL_S", 45) - (time.time() - t0)))
 
