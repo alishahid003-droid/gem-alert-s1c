@@ -795,6 +795,20 @@ def act(d: dict, now: Optional[float] = None) -> dict:
             _real_tx = None
             _real_stake = 0.0
             _real_filled_tokens = None
+            # 8 Dec 2026 (Claude): read-only per-call timing inside the real-execution path --
+            # no logic changed, no call added/removed/reordered. Real finding tonight: a small
+            # number of candidates inside multichain_sniper's own batch loop were taking
+            # 100-144s each (vs ~1-2s for most), dragging whole cycles well over the 45s target,
+            # even after GeckoTerminal call volume was cut in half (solana removed). Ruled out
+            # GeckoTerminal gate() queueing and DexScreener DNS as the cause for these specific
+            # slow candidates (both checked against real logs, neither lines up). This real-buy
+            # path (wallet balance read, gas estimate, the swap call itself) is the one place
+            # left in act() that makes a genuine blocking RPC/broker call per candidate, so
+            # timing it here -- surfaced into the existing _slowest_candidate field the caller
+            # already logs -- should show exactly which real call is responsible next time it
+            # happens, instead of guessing further.
+            _act_timing = {}
+            _t_act_start = time.time()
             try:
                 if _execcfg.EXECUTOR_CONFIG.execution_enabled and _execcfg.EXECUTOR_CONFIG.ready_for_chain(d["chain"]):
                     _buy_fn = (_swap.execute_buy_robinhood_chain if d["chain"] == "robinhood_chain"
@@ -802,7 +816,9 @@ def act(d: dict, now: Optional[float] = None) -> dict:
                     # Same real-wallet-balance sizing as before this change (14 Nov 2026, Ali,
                     # explicit instruction, unchanged): the real buy's dollar amount comes from
                     # the REAL wallet balance on this chain, never from a paper stake.
+                    _t_wallet_start = time.time()
                     _real_wallet_usd = _swap.get_real_wallet_usd(d["chain"])
+                    _act_timing["wallet_balance_read"] = round(time.time() - _t_wallet_start, 2)
                     if _real_wallet_usd is None or _real_wallet_usd < 5.0:
                         _real_reason = (
                             f"refusing real buy: could not read a real {d['chain']} wallet balance "
@@ -819,7 +835,9 @@ def act(d: dict, now: Optional[float] = None) -> dict:
                         # this check never held any of it back. A failed gas-reserve read is
                         # treated exactly like a failed wallet-balance read -- refuse the buy,
                         # never guess a gas cost of $0.
+                        _t_gas_start = time.time()
                         _gas_reserve_usd = _swap.estimate_real_gas_reserve_usd(d["chain"])
+                        _act_timing["gas_reserve_read"] = round(time.time() - _t_gas_start, 2)
                         if _gas_reserve_usd is None:
                             _real_reason = (
                                 f"refusing real buy: could not read a live gas price on "
@@ -844,7 +862,14 @@ def act(d: dict, now: Optional[float] = None) -> dict:
                                     )
                                     _real_stake = 0.0
                         if _real_stake >= 5.0:
+                            _t_buy_start = time.time()
                             _result = _buy_fn(d["addr"], _real_stake)
+                            _act_timing["buy_call"] = round(time.time() - _t_buy_start, 2)
+                            # _result.elapsed_seconds is the swap's own internally-measured
+                            # submit-to-confirm time (already captured, 27 Nov 2026) -- surfaced
+                            # alongside this wrapper's wall-clock timing so a gap between the two
+                            # (retry/backoff overhead outside the swap call itself) is visible too.
+                            _act_timing["buy_call_internal_elapsed"] = getattr(_result, "elapsed_seconds", None)
                             _real_ok = bool(_result.ok)
                             _real_reason = _result.reason
                             _real_tx = _result.tx_signature
@@ -908,6 +933,9 @@ def act(d: dict, now: Optional[float] = None) -> dict:
                     _position_state.mark_stage_buy_failed(d["chain"], d["addr"], f"{lane}_real", reason=_real_reason or "unknown")
             except Exception as _pos_state_exc:  # noqa: BLE001 -- must never raise out of act()
                 _real_reason = (_real_reason or "") + f" [WARNING: position_state record failed: {_pos_state_exc}]"
+            _act_timing["real_block_total"] = round(time.time() - _t_act_start, 2)
+            if _act_timing.get("real_block_total", 0) > 5.0:
+                print(f"[multichain][act_timing] {d['chain']}:{d['addr']} real-path timing (>5s): {_act_timing}", flush=True)
             (opened if _real_ok else refused).append(lane if _real_ok else f"{lane}: {_real_reason}")
             continue
         pos = paper_ledger.open_paper(d["chain"], d["addr"], f"early_{lane}", f"early_{lane}", stake, d["mcap"],
