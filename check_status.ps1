@@ -50,6 +50,19 @@ function Show-Age($path, $label) {
 Show-Age "logs\candidate_eval.jsonl"      "Coin scanning feed    "
 Show-Age "logs\local_poll-fast.log"       "Poll-fast cycle log   "
 Show-Age "logs\shadow_compound_sim.jsonl" "Shadow sim trade log  "
+Show-Age "logs\trade_reasons.jsonl"       "Trade reasoning log   "
+
+Write-Host ""
+Write-Host "----------------------------------------------------------------"
+Write-Host "  TRADE REASONING SUMMARY (win rate / avg result / sample size per signal)"
+Write-Host "----------------------------------------------------------------"
+# 16 Dec 2026 (Ali, explicit request): read-only -- just runs reasons_summary.py and shows its
+# output here. No decision made by this script, nothing written by it.
+try {
+    python3 reasons_summary.py
+} catch {
+    Write-Host "  (could not run reasons_summary.py: $_)" -ForegroundColor DarkGray
+}
 
 Write-Host ""
 Write-Host "================================================================"

@@ -32,6 +32,7 @@ from collections import deque
 from typing import Optional
 
 import state
+import reasoning_log
 
 GT_SLUGS = {"solana": "solana", "bsc": "bsc", "base": "base"}
 
@@ -232,7 +233,7 @@ class Scanner:
             h.append((now, p["mcap"]))
         return k
 
-    def evaluate(self, p: dict, now: float) -> Optional[dict]:
+    def _evaluate_inner(self, p: dict, now: float) -> Optional[dict]:
         k = self.see(p, now)
         mcap, liq = p.get("mcap"), p.get("liq")
         cap = _f("MC_MAX_MCAP_USD", 60_000)
@@ -606,6 +607,102 @@ class Scanner:
         return {"chain": p["chain"], "addr": p["addr"], "name": p["name"], "src": p["src"], "mcap": mcap,
                 "liq": liq, "age_min": round(age_min, 1), "confirmations": conf, "lanes": lanes, "lane": lanes[0],
                 "potential": "100x+" if "core2" in lanes else "10x-50x", "tier": tier_of(conf), "raw": raw_snapshot}
+
+
+    # 16 Dec 2026 (Ali, explicit request): per-trade REASONING LOG -- every candidate the
+    # scanner looks at gets one line in logs/trade_reasons.jsonl recording which real signals
+    # and thresholds drove the decision and why, win or lose, pass or fail. This wrapper changes
+    # NOTHING about the actual entry decision: _evaluate_inner (the original evaluate() body,
+    # renamed, byte-for-byte unchanged otherwise) still makes every call, and this method
+    # returns its result completely unmodified. Logging-only, wrapped in try/except so a
+    # failure here can never raise into or alter the real scan/buy/sell loop (same convention
+    # _log_candidate_eval already uses above). The public method name stays "evaluate" so
+    # every existing caller (run_loop, the test suite) is unaffected.
+    def evaluate(self, p: dict, now: float) -> Optional[dict]:
+        result = self._evaluate_inner(p, now)
+        try:
+            self._log_reasoning(p, now, result)
+        except Exception:  # noqa: BLE001 -- logging must never break the real decision loop
+            pass
+        return result
+
+    def _log_reasoning(self, p: dict, now: float, result: Optional[dict]) -> None:
+        """Builds the plain-English reason + real signal/threshold snapshot for one candidate,
+        using only values already computed or already available as env-configured thresholds --
+        never re-derives or guesses a filter result, only reports what evaluate() already did."""
+        chain = p.get("chain")
+        addr = p.get("addr")
+        symbol = p.get("name")
+        mcap, liq = p.get("mcap"), p.get("liq")
+        rhc = chain in ("robinhood", "robinhood_chain")
+        k = (chain, addr)
+        created = p.get("created") or (self.first.get(k, (now, None))[0])
+        age_min = max(0.0, (now - created) / 60.0) if created else None
+        signals = {
+            "mcap": mcap, "liq": liq, "age_min": round(age_min, 2) if age_min is not None else None,
+            "buys5": p.get("buys5"), "sells5": p.get("sells5"), "buyers5": p.get("buyers5"),
+            "vol5": p.get("vol5"), "vol24": p.get("vol24"), "chg5": p.get("chg5"), "chg1h": p.get("chg1h"),
+        }
+        thresholds = {
+            "min_mcap_usd": _f("MC_MIN_MCAP_USD", 3000), "max_mcap_usd": _f("MC_MAX_MCAP_USD", 60_000),
+            "rhc_min_mcap_usd": _f("MC_RHC_MIN_MCAP_USD", 30_000) if rhc else None,
+            "rhc_max_mcap_usd_floor": _f("MC_RHC_MAX_MCAP_USD_FLOOR", 50_000) if rhc else None,
+            "min_liq_usd": _f("MC_MIN_LIQ_USD", 4000),
+            "max_mcap_liq_ratio": _f("MC_MAX_MCAP_LIQ_RATIO", 1.4),
+            "max_age_min": _f("MC_MAX_AGE_MIN", 60),
+            "min_buys5": _f("MC_MIN_BUYS5", 12), "min_buyers5": _f("MC_MIN_BUYERS5", 8),
+            "min_chg5": _f("MC_MIN_CHG5", 15), "max_chg5": _f("MC_MAX_CHG5", 400),
+            "min_vol_usd": _f("MC_MIN_VOL_USD", 3000),
+            "min_conf": _f("MC_MIN_CONF_STONK" if p.get("src") == "stonkfun" else "MC_MIN_CONF",
+                           2 if p.get("src") == "stonkfun" else 3),
+            "early_lanes_min_conf": _f("EARLY_LANES_MIN_CONF", 5),
+        }
+        if result is None:
+            # evaluate() returned None -- a real filter rejected this candidate somewhere inside
+            # _evaluate_inner. The exact filter name isn't visible from out here without
+            # touching that function's internals (which this change must never do), so the
+            # reason given is an honest, best-effort read of the SAME real signal values against
+            # the SAME real thresholds just captured above -- not a guess at a number, a report
+            # of the actual values that would have failed. Where none of the plain checks below
+            # explain it, that is said plainly rather than invented.
+            reason = None
+            filters = {}
+            if not mcap or mcap <= 0:
+                reason = "no readable market cap at decision time"
+            elif mcap < thresholds["min_mcap_usd"]:
+                reason = f"mcap ${mcap:,.0f} below the ${thresholds['min_mcap_usd']:,.0f} floor"
+            elif rhc and thresholds["rhc_min_mcap_usd"] and mcap < thresholds["rhc_min_mcap_usd"]:
+                reason = f"robinhood_chain mcap ${mcap:,.0f} below the ${thresholds['rhc_min_mcap_usd']:,.0f} chain-specific floor"
+            elif rhc and thresholds["rhc_max_mcap_usd_floor"] and mcap >= thresholds["rhc_max_mcap_usd_floor"]:
+                reason = f"robinhood_chain mcap ${mcap:,.0f} at/above the ${thresholds['rhc_max_mcap_usd_floor']:,.0f} ceiling"
+            elif liq is not None and liq < thresholds["min_liq_usd"]:
+                reason = f"liquidity ${liq:,.0f} below the ${thresholds['min_liq_usd']:,.0f} floor"
+            elif liq is not None and liq > 0 and mcap is not None and (mcap / liq) >= thresholds["max_mcap_liq_ratio"]:
+                reason = f"mcap/liq ratio {round(mcap/liq, 2)} at/above the {thresholds['max_mcap_liq_ratio']} ceiling"
+            elif age_min is not None and age_min > thresholds["max_age_min"]:
+                reason = f"age {round(age_min,1)}min past the {thresholds['max_age_min']}min max"
+            elif chain == "solana" and not _f("MC_SOLANA_ENABLED", 0.0):
+                reason = "solana is blocked from the books (MC_SOLANA_ENABLED unset) -- data/pattern collection only"
+            else:
+                reason = "did not reach the required confirmation count or failed a chain-specific quality gate -- see logs/local_runner.log for the exact [multichain] filtered: line at this timestamp"
+            filters = {
+                "mcap_floor_ok": bool(mcap and mcap >= thresholds["min_mcap_usd"]),
+                "liq_floor_ok": bool(liq is None or liq >= thresholds["min_liq_usd"]),
+                "age_ok": bool(age_min is None or age_min <= thresholds["max_age_min"]),
+            }
+            reasoning_log.log_eval(chain, addr, symbol, "SKIP", reason, signals=signals,
+                                    thresholds=thresholds, filters=filters, lanes=[], now=now)
+        else:
+            conf = result.get("confirmations") or []
+            lanes = result.get("lanes") or []
+            reason = (f"entered on {len(conf)} confirmation(s) [{', '.join(str(c) for c in conf)}] "
+                      f"-> lane(s) {', '.join(str(l) for l in lanes) or result.get('lane', '?')}")
+            filters = {
+                "mcap_floor_ok": True, "liq_floor_ok": True, "age_ok": True,
+                "confirmation_floor_ok": True,
+            }
+            reasoning_log.log_eval(chain, addr, symbol, "ENTER", reason, signals=signals,
+                                    thresholds=thresholds, filters=filters, lanes=lanes, now=now)
 
 
 def evm_safe(chain: str, addr: str) -> tuple:

@@ -1,0 +1,148 @@
+"""16 Dec 2026 (Ali, explicit request): summary over logs/trade_reasons.jsonl -- win rate, average
+result and sample size per reason tag / signal combination, with an explicit note wherever the
+sample is under 30 trades. Read-only: never writes to trade_reasons.jsonl or any other log, never
+makes a trading decision. Run as: python3 reasons_summary.py
+"""
+import json
+import os
+import sys
+from collections import defaultdict
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LOG_PATH = os.path.join(_HERE, "logs", "trade_reasons.jsonl")
+MIN_SAMPLE = 30
+
+
+def _load_rows(path):
+    rows = []
+    if not os.path.exists(path):
+        return rows
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def _join_open_close(rows):
+    """Returns a list of dicts, one per closed trade, each carrying its OPEN row's
+    confirmations/signal/module and its CLOSE row's pnl/exit_type/hold_seconds, joined on id."""
+    opens = {}
+    for r in rows:
+        if r.get("kind") == "open" and r.get("id"):
+            opens[r["id"]] = r
+    joined = []
+    for r in rows:
+        if r.get("kind") != "close" or not r.get("id"):
+            continue
+        o = opens.get(r["id"])
+        joined.append({
+            "id": r["id"],
+            "chain": r.get("chain"),
+            "module": r.get("module"),
+            "exit_type": r.get("exit_type"),
+            "close_reason": r.get("close_reason"),
+            "pnl_usd": r.get("pnl_usd"),
+            "pnl_pct": r.get("pnl_pct"),
+            "hold_seconds": r.get("hold_seconds"),
+            "win": r.get("win"),
+            "confirmations": tuple(sorted((o or {}).get("confirmations") or [])),
+            "signal": (o or {}).get("signal"),
+        })
+    return joined
+
+
+def _stats(trades):
+    n = len(trades)
+    if n == 0:
+        return {"n": 0, "win_rate": None, "avg_pnl_usd": None, "avg_pnl_pct": None, "net_pnl_usd": 0.0}
+    wins = sum(1 for t in trades if t.get("win"))
+    pnl_usd_vals = [t["pnl_usd"] for t in trades if t.get("pnl_usd") is not None]
+    pnl_pct_vals = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
+    return {
+        "n": n,
+        "win_rate": round(100.0 * wins / n, 1),
+        "avg_pnl_usd": round(sum(pnl_usd_vals) / len(pnl_usd_vals), 2) if pnl_usd_vals else None,
+        "avg_pnl_pct": round(sum(pnl_pct_vals) / len(pnl_pct_vals), 1) if pnl_pct_vals else None,
+        "net_pnl_usd": round(sum(pnl_usd_vals), 2) if pnl_usd_vals else 0.0,
+    }
+
+
+def _print_group(title, grouped):
+    print(f"\n{title}")
+    print("-" * len(title))
+    if not grouped:
+        print("  (no closed trades yet)")
+        return
+    rows = []
+    for key, trades in grouped.items():
+        s = _stats(trades)
+        rows.append((key, s))
+    rows.sort(key=lambda kv: kv[1]["n"], reverse=True)
+    for key, s in rows:
+        flag = "  [SAMPLE TOO SMALL -- under 30 trades, do not trust this rate]" if s["n"] < MIN_SAMPLE else ""
+        print(f"  {key!s:<60} n={s['n']:<5} win_rate={s['win_rate']}%  "
+              f"avg_pnl=${s['avg_pnl_usd']} ({s['avg_pnl_pct']}%)  net=${s['net_pnl_usd']}{flag}")
+
+
+def main():
+    rows = _load_rows(_LOG_PATH)
+    if not rows:
+        print(f"No data yet in {_LOG_PATH} -- nothing to summarize.")
+        return 0
+
+    n_eval = sum(1 for r in rows if r.get("kind") == "eval")
+    n_enter = sum(1 for r in rows if r.get("kind") == "eval" and r.get("decision") == "ENTER")
+    n_skip = sum(1 for r in rows if r.get("kind") == "eval" and r.get("decision") == "SKIP")
+    n_open = sum(1 for r in rows if r.get("kind") == "open")
+    n_close = sum(1 for r in rows if r.get("kind") == "close")
+
+    print("=" * 72)
+    print("  TRADE REASONING LOG SUMMARY")
+    print("=" * 72)
+    print(f"  Source: {_LOG_PATH}")
+    print(f"  Candidates evaluated: {n_eval}  (ENTER={n_enter}, SKIP={n_skip})")
+    print(f"  Positions opened: {n_open}   Positions closed: {n_close}")
+    if n_close < MIN_SAMPLE:
+        print(f"  NOTE: only {n_close} closed trades logged so far -- every rate below is on a "
+              f"sample under the {MIN_SAMPLE}-trade floor. Treat every win rate as provisional.")
+
+    closed = _join_open_close(rows)
+
+    by_module = defaultdict(list)
+    by_chain = defaultdict(list)
+    by_signal = defaultdict(list)
+    by_conf_combo = defaultdict(list)
+    by_close_reason = defaultdict(list)
+    for t in closed:
+        by_module[t.get("module") or "(unknown)"].append(t)
+        by_chain[t.get("chain") or "(unknown)"].append(t)
+        by_signal[t.get("signal") or "(unknown)"].append(t)
+        combo = t["confirmations"] if t["confirmations"] else ("(none)",)
+        by_conf_combo[combo].append(t)
+        by_close_reason[t.get("close_reason") or "(unknown)"].append(t)
+
+    _print_group("By module", by_module)
+    _print_group("By chain", by_chain)
+    _print_group("By signal", by_signal)
+    _print_group("By confirmation combo", by_conf_combo)
+    _print_group("By close reason", by_close_reason)
+
+    overall = _stats(closed)
+    print("\nOverall")
+    print("-------")
+    print(f"  n={overall['n']}  win_rate={overall['win_rate']}%  "
+          f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
+    if overall["n"] < MIN_SAMPLE:
+        print(f"  [SAMPLE TOO SMALL -- under {MIN_SAMPLE} trades, do not trust this rate]")
+    print("=" * 72)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

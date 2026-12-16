@@ -28,6 +28,7 @@ import time
 from typing import Callable, Optional
 
 import state
+import reasoning_log
 from executor import exit_rules
 from executor.moonbag import DEFAULT_TRIM_LADDER
 
@@ -315,6 +316,19 @@ def _open_paper_unlocked(chain: str, token: str, source: str, signal: str, usd: 
         start_probation(pos, full_usd=pos["usd"])
     book[pid] = pos
     state.set_value(OPEN_KEY, book)
+    # 16 Dec 2026 (Ali, explicit request): per-trade REASONING LOG -- every opened
+    # position (paper or real-mirrored) gets one OPEN row in logs/trade_reasons.jsonl,
+    # carrying the same id (pos["id"], already unique per chain:token:source) the
+    # matching CLOSE row will reuse. Logging-only, wrapped in try/except so a failure
+    # here can never break a real position open -- the position above is already fully
+    # committed to the book before this runs.
+    try:
+        reasoning_log.log_open(pos["id"], chain, token, module, (tags or {}).get("name"),
+                               pos["usd"], pos["entry_mcap"], signal, (tags or {}).get("confirmations"),
+                               f"opened via {module} on signal={signal!r}, band={band!r}, "
+                               f"confirmations={(tags or {}).get('confirmations')}", now=now)
+    except Exception:  # noqa: BLE001
+        pass
     return pos
 
 
@@ -412,6 +426,17 @@ def _close(pos: dict, exit_type: str, reason: str, now: float) -> dict:
     pos["pnl_usd"] = round(pos["proceeds_usd"] - pos["usd"], 4)
     pos["pnl_pct"] = round(pos["pnl_usd"] / pos["usd"] * 100, 2) if pos["usd"] else 0.0
     pos["win"] = pos["pnl_usd"] > 0
+    # 16 Dec 2026 (Ali, explicit request): per-trade REASONING LOG -- every closed position
+    # (win or loss, no filtering to winners only) gets one CLOSE row in
+    # logs/trade_reasons.jsonl, same "id" as its OPEN row so the two can be joined.
+    # Logging-only, wrapped in try/except so a failure here can never break a real close --
+    # every field on pos above is already final by this point.
+    try:
+        reasoning_log.log_close(pos.get("id"), pos.get("chain"), pos.get("token"), pos.get("module"),
+                                exit_type, reason, pos["pnl_usd"], pos["pnl_pct"],
+                                pos.get("opened_ts"), now=now)
+    except Exception:  # noqa: BLE001
+        pass
     return pos
 
 
