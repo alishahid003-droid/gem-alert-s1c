@@ -356,6 +356,34 @@ def test_liquidity_collapse_never_books_fake_profit():
     rows = pl.module_rows("sprint", include_runners=True)
     assert rows and rows[0]["pnl_usd"] < 0 and rows[0]["close_reason"].startswith("liquidity")
 
+def test_sell_caps_impossible_mult_instead_of_booking_fake_millions():
+    """23 Dec 2026 (Ali, 'fix all' -- real-data bug found via reasons_summary.py's solana
+    section): 3 real closes in logs/trade_reasons.jsonl showed pnl_usd in the millions off
+    $14-91 stakes (e.g. $27.01 -> $4,637,251.46 pnl_usd, a 171,686x 'return' on a 13.9s hold).
+    Root cause: _sell()'s mult = mcap / entry_mcap had no upper bound once
+    price_sanity.accept_dict() eventually accepted a persistent feed-glitch jump as real (its
+    own MAX_SKIPS=3 rule is designed to do exactly that for a genuine run). MAX_SELL_MULT
+    (1000x) is set far above the single biggest legitimate historical win (204.6x) and far
+    below these corrupted rows, so a feed glitch is now clamped instead of booking an
+    impossible paper 'win'."""
+    pos = {"id": "test:corrupted", "usd": 27.01, "entry_mcap": 4194.0, "remaining": 1.0,
+           "cost_pct": 0.0, "proceeds_usd": 0.0, "events": []}
+    bad_mcap = 4194.0 * 171_686.47   # reproduces the real corrupted read, scaled off the real stake
+    pl._sell(pos, 1.0, bad_mcap, "test glitch", T0)
+    assert pos["proceeds_usd"] <= pos["usd"] * pl.MAX_SELL_MULT + 1e-6
+    assert pos["proceeds_usd"] == pytest.approx(27.01 * 1000.0, rel=1e-6)
+
+
+def test_sell_does_not_clip_a_legitimate_large_win():
+    """Companion to the cap test above: the single biggest real historical win (204.6x) must
+    pass through MAX_SELL_MULT completely untouched -- the cap exists for feed-glitch payouts
+    far beyond anything real, never for a genuine moonshot."""
+    pos = {"id": "test:legit", "usd": 100.0, "entry_mcap": 1000.0, "remaining": 1.0,
+           "cost_pct": 0.0, "proceeds_usd": 0.0, "events": []}
+    legit_mcap = 1000.0 * 204.6
+    pl._sell(pos, 1.0, legit_mcap, "test legit", T0)
+    assert pos["proceeds_usd"] == pytest.approx(100.0 * 204.6, rel=1e-6)
+
 
 def test_legacy_paper_traders_retired_by_default(monkeypatch):
     monkeypatch.setenv("LEGACY_PAPER_ENABLED", "false")

@@ -114,6 +114,23 @@ EXECUTABLE_CHAINS = {"solana", "bsc", "robinhood_chain"}
 PAPER_CHAINS = EXECUTABLE_CHAINS | {"base"}
 PAPER_SCALP_USD = 25.0   # compound-scalper paper size (the pool's seed scale)
 
+# 23 Dec 2026 (Ali, explicit request: "fix all" -- the corrupted-PnL bug flagged in
+# reasons_summary.py's solana section): 3 real closes in logs/trade_reasons.jsonl showed
+# pnl_usd in the millions off stakes of $14-91 (e.g. $27.01 -> $4,637,251.46, a 171,686x
+# "return" on a 13.9s hold) -- confirmed root cause via replay: _sell()'s
+# `mult = mcap / pos["entry_mcap"]` has NO upper bound once price_sanity.accept_dict() lets
+# a read through. accept_dict's own MAX_SKIPS=3 rule is explicitly designed to eventually
+# accept a persistent jump "as real (a genuine rug or a genuine run)" -- so a price-feed
+# glitch that happens to repeat 4+ cycles in a row (confirmed: both corrupted tokens were
+# opened by two sniper modules within 5s of each other at an identical entry_mcap=4194.0,
+# consistent with a feed glitch at the exact entry moment) sails straight through the jump
+# filter and then has nothing stopping it here. The single legitimate biggest real win in
+# the full history (294 closes) is 204.6x (20,459.74%, a written-off/delisted rug-pull
+# multibagger) -- MAX_SELL_MULT below is set far above every real observed outcome and far
+# below the corrupted rows, so it can never clip a genuine moonshot but always catches a
+# feed-glitch payout like these three.
+MAX_SELL_MULT = 1000.0   # absolute ceiling on mcap/entry_mcap inside _sell(); see comment above
+
 
 def _cost_pct(chain: str, usd: float, liquidity_usd: Optional[float]) -> float:
     from executor.compound_scalper import estimate_round_trip_cost_pct
@@ -370,6 +387,17 @@ def _sell(pos: dict, pct_of_original: float, mcap: float, why: str, now: float, 
     if pct <= 0:
         return
     mult = mcap / pos["entry_mcap"]
+    if mult > MAX_SELL_MULT:
+        # 23 Dec 2026 (Ali, "fix all" -- corrupted-PnL fix, see MAX_SELL_MULT comment above):
+        # this mult is impossible for a real exit at this point -- log it plainly (so it stays
+        # visible/auditable rather than silently vanishing) and clamp it rather than letting a
+        # feed glitch book a multi-million-dollar paper "win".
+        try:
+            print(f"[paper_ledger] MULT CAPPED: {pos.get('id')} raw_mult={mult:.2f} "
+                  f"clamped_to={MAX_SELL_MULT:.2f} mcap={mcap!r} entry_mcap={pos.get('entry_mcap')!r}")
+        except Exception:  # noqa: BLE001
+            pass
+        mult = MAX_SELL_MULT
     proceeds = pos["usd"] * pct * mult * (1.0 - pos["cost_pct"])
     if pos.get("live"):
         # 8 Nov 2026 (Ali, live-wiring build): FIXED -- this used to always call

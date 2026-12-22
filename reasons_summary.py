@@ -2,6 +2,15 @@
 result and sample size per reason tag / signal combination, with an explicit note wherever the
 sample is under 30 trades. Read-only: never writes to trade_reasons.jsonl or any other log, never
 makes a trading decision. Run as: python3 reasons_summary.py
+
+22 Dec 2026 (Ali, explicit request): real execution (base/robinhood_chain) and solana pattern
+tracking (paper-only, not real) were being summarized together in one undifferentiated report,
+so solana rows -- including a known corrupted-PnL outlier -- were mixing into what looked like
+one combined picture. Ali asked for these split into two clearly separated sections so they are
+never confused again: "REAL EXECUTION (base/robinhood_chain)" and
+"SOLANA PATTERN TRACKING (paper only, not real)". Any chain that is neither (should not happen,
+but logged defensively) gets its own third "OTHER / UNEXPECTED CHAINS" section rather than being
+silently dropped.
 """
 import json
 import os
@@ -11,6 +20,9 @@ from collections import defaultdict
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _LOG_PATH = os.path.join(_HERE, "logs", "trade_reasons.jsonl")
 MIN_SAMPLE = 30
+
+REAL_CHAINS = ("base", "robinhood_chain")
+SOLANA_CHAINS = ("solana",)
 
 
 def _load_rows(path):
@@ -90,6 +102,50 @@ def _print_group(title, grouped):
               f"avg_pnl=${s['avg_pnl_usd']} ({s['avg_pnl_pct']}%)  net=${s['net_pnl_usd']}{flag}")
 
 
+def _print_section(section_title, closed_trades):
+    print("\n" + "=" * 72)
+    print(f"  {section_title}")
+    print("=" * 72)
+
+    if not closed_trades:
+        print("  (no closed trades yet in this section)")
+        print("=" * 72)
+        return
+
+    if len(closed_trades) < MIN_SAMPLE:
+        print(f"  NOTE: only {len(closed_trades)} closed trades in this section -- every rate "
+              f"below is on a sample under the {MIN_SAMPLE}-trade floor. Treat every win rate as "
+              f"provisional.")
+
+    by_module = defaultdict(list)
+    by_chain = defaultdict(list)
+    by_signal = defaultdict(list)
+    by_conf_combo = defaultdict(list)
+    by_close_reason = defaultdict(list)
+    for t in closed_trades:
+        by_module[t.get("module") or "(unknown)"].append(t)
+        by_chain[t.get("chain") or "(unknown)"].append(t)
+        by_signal[t.get("signal") or "(unknown)"].append(t)
+        combo = t["confirmations"] if t["confirmations"] else ("(none)",)
+        by_conf_combo[combo].append(t)
+        by_close_reason[t.get("close_reason") or "(unknown)"].append(t)
+
+    _print_group("By module", by_module)
+    _print_group("By chain", by_chain)
+    _print_group("By signal", by_signal)
+    _print_group("By confirmation combo", by_conf_combo)
+    _print_group("By close reason", by_close_reason)
+
+    overall = _stats(closed_trades)
+    print("\nSection overall")
+    print("---------------")
+    print(f"  n={overall['n']}  win_rate={overall['win_rate']}%  "
+          f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
+    if overall["n"] < MIN_SAMPLE:
+        print(f"  [SAMPLE TOO SMALL -- under {MIN_SAMPLE} trades, do not trust this rate]")
+    print("=" * 72)
+
+
 def main():
     rows = _load_rows(_LOG_PATH)
     if not rows:
@@ -114,28 +170,19 @@ def main():
 
     closed = _join_open_close(rows)
 
-    by_module = defaultdict(list)
-    by_chain = defaultdict(list)
-    by_signal = defaultdict(list)
-    by_conf_combo = defaultdict(list)
-    by_close_reason = defaultdict(list)
-    for t in closed:
-        by_module[t.get("module") or "(unknown)"].append(t)
-        by_chain[t.get("chain") or "(unknown)"].append(t)
-        by_signal[t.get("signal") or "(unknown)"].append(t)
-        combo = t["confirmations"] if t["confirmations"] else ("(none)",)
-        by_conf_combo[combo].append(t)
-        by_close_reason[t.get("close_reason") or "(unknown)"].append(t)
+    real_closed = [t for t in closed if t.get("chain") in REAL_CHAINS]
+    solana_closed = [t for t in closed if t.get("chain") in SOLANA_CHAINS]
+    other_closed = [t for t in closed if t.get("chain") not in REAL_CHAINS and t.get("chain") not in SOLANA_CHAINS]
 
-    _print_group("By module", by_module)
-    _print_group("By chain", by_chain)
-    _print_group("By signal", by_signal)
-    _print_group("By confirmation combo", by_conf_combo)
-    _print_group("By close reason", by_close_reason)
+    _print_section("REAL EXECUTION (base/robinhood_chain) -- real money, real trades", real_closed)
+    _print_section("SOLANA PATTERN TRACKING (paper only, not real) -- never touches real equity", solana_closed)
+    if other_closed:
+        _print_section("OTHER / UNEXPECTED CHAINS -- should not normally appear, check source", other_closed)
 
     overall = _stats(closed)
-    print("\nOverall")
-    print("-------")
+    print("\n" + "=" * 72)
+    print("  COMBINED TOTAL (all chains, all sections above)")
+    print("=" * 72)
     print(f"  n={overall['n']}  win_rate={overall['win_rate']}%  "
           f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
     if overall["n"] < MIN_SAMPLE:
