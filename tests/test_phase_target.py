@@ -329,3 +329,66 @@ def test_can_open_unaffected_for_copy_and_solana_books_when_paused(monkeypatch):
     for book in ("dev_list", "leaderboard", "solana_sprint", "solana_compound"):
         ok, why = books.can_open(book)
         assert "paused" not in why.lower()
+
+
+# 22 Dec 2026 (Ali, drawdown-probe fix): real shadow sim got permanently stuck -- equity frozen
+# at $130.63 for 18 days straight (4-22 Dec), because the drawdown pause-only breaker had no
+# recovery path once every position closed (next_stake() returned flat 0.0 while paused, so
+# equity could never move, so it could never climb back over its own floor). Fixed in
+# shadow_compound_sim_v3.py (reduced-size probe trade allowed only when zero positions are
+# open) and mirrored here as a pause_reason tag so a future real caller can tell a recoverable
+# drawdown pause apart from Ali's explicit target_hit hard stop (which must NEVER auto-resume
+# or be probed around -- see his 23 Nov 2026 explicit requirement, tested above).
+def test_pause_reason_is_drawdown_after_drawdown_pause(monkeypatch):
+    _set_combined_equity(monkeypatch, 1000.0)
+    pt.start_phase("1", now=1000.0)
+    _set_combined_equity(monkeypatch, 2000.0)
+    pt.check(now=1100.0)
+    _set_combined_equity(monkeypatch, 900.0)          # trips the breaker (900 <= 65% of 2000)
+    pt.check(now=1200.0)
+    assert pt.is_paused() is True
+    assert pt.pause_reason() == "drawdown"
+
+
+def test_pause_reason_is_target_hit_after_target_hit(monkeypatch):
+    _set_combined_equity(monkeypatch, 115.0)
+    pt.start_phase("1", now=1000.0)
+    _set_combined_equity(monkeypatch, 27_000.0)
+    pt.check(now=2000.0)
+    assert pt.is_paused() is True
+    assert pt.pause_reason() == "target_hit"
+
+
+def test_target_hit_pause_never_auto_clears_even_if_equity_stays_above_its_own_floor(monkeypatch):
+    """The real bug this guards against: drawdown_resume's condition used to be just
+    `was_paused and eq > floor` -- after a target_hit, equity is already far above the (lower,
+    pre-target) drawdown floor, so with the old code the VERY NEXT check() call would wrongly
+    fire a drawdown_resume and silently undo Ali's explicit, manual-only target_hit stop. Now
+    gated on pause_reason() == "drawdown", so a target_hit pause can only ever be cleared by
+    Ali calling start_phase() for the next phase himself."""
+    _set_combined_equity(monkeypatch, 115.0)
+    pt.start_phase("1", now=1000.0)
+    _set_combined_equity(monkeypatch, 27_000.0)
+    out = pt.check(now=2000.0)
+    assert any(e["type"] == "target_hit" for e in out["fired"])
+    assert pt.is_paused() is True
+    assert pt.pause_reason() == "target_hit"
+    # equity stays flat and well above the (much lower) drawdown floor for several more cycles
+    for t in (2100.0, 2200.0, 2300.0):
+        out = pt.check(now=t)
+        types = [e["type"] for e in out["fired"]]
+        assert "drawdown_resume" not in types
+        assert pt.is_paused() is True
+        assert pt.pause_reason() == "target_hit"
+
+
+def test_pause_reason_clears_on_start_phase(monkeypatch):
+    _set_combined_equity(monkeypatch, 115.0)
+    pt.start_phase("1", now=1000.0)
+    _set_combined_equity(monkeypatch, 27_000.0)
+    pt.check(now=2000.0)
+    assert pt.pause_reason() == "target_hit"
+    _set_combined_equity(monkeypatch, 25_000.0)
+    pt.start_phase("2", now=3000.0)
+    assert pt.is_paused() is False
+    assert pt.pause_reason() is None

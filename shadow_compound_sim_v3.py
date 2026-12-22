@@ -124,6 +124,30 @@ CONFIRM_CHECK_ENABLED = os.environ.get("SHADOW_CONFIRM_CHECK", "1").strip() != "
 # the floor). Raised to 65% -- cuts stall rate to ~1% for ~1 extra day of climb time. Matches
 # the same tuning just applied to executor/phase_target.py's PHASES dict (real system).
 DRAWDOWN_PAUSE_PCT = float(os.environ.get("SHADOW_DRAWDOWN_PAUSE_PCT", "0.65"))
+# 22 Dec 2026 (Ali, found live: equity stuck at $130.63 for 18 days straight, Dec 4-22):
+# the pause-only breaker above has NO recovery path once every open position has closed --
+# next_stake() returned a flat 0.0 while paused, so equity could never move, so it could
+# never climb back over its own floor. Confirmed via real logs/shadow_compound_sim.jsonl:
+# last base/robinhood_chain open was 1796366236 (4 Dec 06:37 UTC), zero since, 5,200+
+# consecutive skip_drawdown_paused events, equity frozen at the exact same $130.63 the
+# entire time. This is the same design gap executor/phase_target.py's own docstring already
+# admits in its drawdown-breaker comment ("has nothing to recover with") -- it just hasn't
+# bitten there yet because is_paused() isn't wired into any real caller yet (confirmed by
+# grep). Fix, Ali's explicit choice: allow a single reduced-size PROBE trade while paused,
+# but ONLY when zero positions are currently open (so a probe can never compound on top of
+# an existing loss -- if anything is still open, stay fully paused exactly as before).
+# Probe size is a flat fraction of equity, deliberately small and NOT run through Curve C's
+# normal tapering, so one probe's downside is bounded no matter how large equity has grown.
+# Normal full Curve-C-sized trading resumes automatically the moment a probe (or a surviving
+# open position) pushes equity back above the floor -- update_drawdown_state() already
+# flips self.paused back to False on its very next call once eq > floor, unchanged.
+DRAWDOWN_PROBE_PCT = float(os.environ.get("SHADOW_DRAWDOWN_PROBE_PCT", "0.05"))
+DRAWDOWN_PROBE_FLOOR_USD = float(os.environ.get("SHADOW_DRAWDOWN_PROBE_FLOOR_USD", "5.0"))
+# 22 Dec 2026 (Ali, explicit: 5): after this many CONSECUTIVE losing probes, stop probing
+# entirely and raise a visible alert instead of quietly bleeding equity down forever at
+# the probe floor -- Ali's own call after seeing the worst-case simulation (8 straight
+# losing $5-6 probes losing ~$44 of real equity with no circuit breaker).
+DRAWDOWN_PROBE_MAX_CONSECUTIVE_LOSSES = int(os.environ.get("SHADOW_DRAWDOWN_PROBE_MAX_LOSSES", "5"))
 # Matches executor/books.py max_open()'s real floor for "daily"-kind books (compound) -- 8.
 # The shadow sim had NO concurrency cap at all before this; real trading's own max_open()
 # already enforces one, so this brings the shadow sim in line with the real book it mirrors.
@@ -137,6 +161,13 @@ class _ShadowEquity:
         self.committed_usd = 0.0
         self.peak_equity = start_usd
         self.paused = False
+        # 22 Dec 2026 (Ali, drawdown-probe fix): tracks consecutive LOSING probes while paused +
+        # flat (see next_stake()). Reset to 0 on any winning probe or any ordinary (non-paused)
+        # trade. Once it hits DRAWDOWN_PROBE_MAX_CONSECUTIVE_LOSSES, probing stops entirely
+        # (probe_hard_stopped=True) until Ali resets it manually -- see reset_probe_hard_stop().
+        self.consecutive_probe_losses = 0
+        self.probe_hard_stopped = False
+        self._last_open_was_probe = False
 
     @property
     def equity(self):
@@ -159,7 +190,27 @@ class _ShadowEquity:
     def next_stake(self, n_open_now: int = 0, liquidity_usd=None):
         eq = self.equity
         if self.paused:
-            return 0.0
+            # 22 Dec 2026 (Ali, drawdown-probe fix): a flat 0.0 here with nothing open is a
+            # permanent lockup (see DRAWDOWN_PROBE_PCT comment above) -- only probe when
+            # genuinely flat (n_open_now == 0); if anything is still open, stay fully paused.
+            #
+            # CAUGHT BEFORE DEPLOY by checking against the real stuck state instead of shipping
+            # on first pass: at the actual live equity this bug was found at ($130.63),
+            # eq * DRAWDOWN_PROBE_PCT (5%) = $6.53 -- BELOW STAKE_FLOOR_USD ($15.0). Gating the
+            # probe on the same floor as an ordinary trade would have silently kept the real
+            # stuck state stuck even after this "fix" shipped. A probe is a deliberate recovery
+            # action, not an ordinary sized trade, so it gets its own floor
+            # (SHADOW_DRAWDOWN_PROBE_FLOOR_USD, default $5 -- small enough to never be a
+            # meaningful risk even on a badly depleted account, same order of magnitude as
+            # MIN_EQUITY_TO_TRADE) instead of reusing STAKE_FLOOR_USD.
+            if self.probe_hard_stopped:
+                return 0.0
+            if n_open_now > 0 or eq < MIN_EQUITY_TO_TRADE:
+                return 0.0
+            self._last_open_was_probe = True
+            probe = round(eq * DRAWDOWN_PROBE_PCT, 2)
+            return probe if probe >= DRAWDOWN_PROBE_FLOOR_USD else round(DRAWDOWN_PROBE_FLOOR_USD, 2)
+        self._last_open_was_probe = False
         if eq < MIN_EQUITY_TO_TRADE:
             return 0.0
         # 23 Nov 2026 (Ali, capital-starvation gap): real system spreads capital across up to
@@ -216,12 +267,31 @@ class _ShadowEquity:
             return 0.0
         return round(stake, 2)
 
-    def open_stake(self, usd):
+    def open_stake(self, usd, is_probe: bool = False):
         self.committed_usd = round(self.committed_usd + usd, 2)
+        self._open_was_probe_flag = is_probe
 
-    def close_stake(self, usd, pnl_usd):
+    def close_stake(self, usd, pnl_usd, is_probe: bool = False):
         self.committed_usd = round(max(0.0, self.committed_usd - usd), 2)
         self.realized_pnl = round(self.realized_pnl + pnl_usd, 2)
+        # 22 Dec 2026 (Ali, explicit: stop after 5 consecutive losing probes): only a probe's
+        # own result moves this counter -- an ordinary (non-paused) trade's result is irrelevant
+        # to it. A winning probe resets the counter to 0 (the recovery is working); a losing
+        # probe increments it, and hitting the cap trips probe_hard_stopped so next_stake()
+        # refuses every further probe until Ali manually calls reset_probe_hard_stop().
+        if is_probe:
+            if pnl_usd > 0:
+                self.consecutive_probe_losses = 0
+            else:
+                self.consecutive_probe_losses += 1
+                if self.consecutive_probe_losses >= DRAWDOWN_PROBE_MAX_CONSECUTIVE_LOSSES:
+                    self.probe_hard_stopped = True
+
+    def reset_probe_hard_stop(self):
+        """Manual-only escape hatch -- Ali's call, not automatic. Clears the hard stop and the
+        loss counter so probing can resume; does NOT touch equity, peak_equity or paused."""
+        self.consecutive_probe_losses = 0
+        self.probe_hard_stopped = False
 
 
 def _load_seen_addrs():
@@ -610,12 +680,15 @@ def main():
                     print(f"[shadow_diag] DROPPED (chain not in slugs): chain={cand['chain']} "
                           f"addr={cand['addr']} slugs_known={list(slugs.keys())}", flush=True)
                     continue
-                if eq_pool.paused:
+                n_open_now = len(open_positions) + len(pending_closes)
+                if eq_pool.paused and n_open_now > 0:
+                    # 22 Dec 2026 (Ali, drawdown-probe fix): still fully paused while anything
+                    # is open -- unchanged behavior. Only a genuinely flat pause (n_open_now==0)
+                    # falls through to next_stake(), which itself decides the reduced probe size.
                     _append_shadow({"event": "skip_drawdown_paused", "ts": now, "chain": cand["chain"],
                                      "addr": cand["addr"], "equity": eq_pool.equity,
                                      "peak_equity": eq_pool.peak_equity})
                     continue
-                n_open_now = len(open_positions) + len(pending_closes)
                 if n_open_now >= MAX_CONCURRENT_POSITIONS:
                     _append_shadow({"event": "skip_max_concurrent", "ts": now, "chain": cand["chain"],
                                      "addr": cand["addr"], "n_open": n_open_now,
@@ -643,15 +716,28 @@ def main():
                     seen.add((cand["chain"], cand["addr"]))
                     continue
                 key = (cand["chain"], cand["addr"])
+                # 22 Dec 2026 (Ali, drawdown-probe fix): tag whether this open was a reduced-size
+                # recovery probe (paused + flat, see next_stake()) so Dashboard/reasoning-log
+                # readers can tell a probe apart from an ordinary full-size Curve-C entry, AND so
+                # every close site below (there are 3) can read it back off pos itself to credit
+                # the right outcome to eq_pool's consecutive-probe-loss counter.
+                is_probe = bool(eq_pool.paused and n_open_now == 0)
+                pos["drawdown_probe"] = is_probe
                 open_positions[key] = pos
                 seen.add(key)
-                eq_pool.open_stake(stake)
+                eq_pool.open_stake(stake, is_probe=is_probe)
                 _append_shadow({"event": "open", "ts": now, "chain": cand["chain"], "addr": cand["addr"],
                                  "entry_mcap": pos["entry_mcap"], "stake_usd": stake,
                                  "cost_pct": pos["cost_pct"], "equity_after_open": eq_pool.equity,
                                  "committed_after_open": eq_pool.committed_usd,
                                  "entry_confirmed_fresh": pos["entry_confirmed_fresh"],
-                                 "entry_scan_mcap": pos["entry_scan_mcap"]})
+                                 "entry_scan_mcap": pos["entry_scan_mcap"],
+                                 "drawdown_probe": is_probe})
+                if is_probe:
+                    print(f"[shadow_compound_sim] DRAWDOWN PROBE: opening reduced-size "
+                          f"(${stake:,.2f}) recovery trade on {cand['chain']} {cand['addr']} while "
+                          f"paused+flat (equity=${eq_pool.equity:,.2f}, consecutive_probe_losses="
+                          f"{eq_pool.consecutive_probe_losses})", flush=True)
                 print(f"[shadow_compound_sim] OPEN {cand['chain']} {cand['addr']} "
                       f"entry_mcap=${pos['entry_mcap']:,.0f} "
                       f"(fresh={pos['entry_confirmed_fresh']}, scan=${pos['entry_scan_mcap']:,.0f}) "
@@ -682,7 +768,17 @@ def main():
                 # from a single stale trace point).
                 drift = max(-0.15, min(0.15, exec_ratio - 1.0))
                 pnl_adj = pnl + stk * drift if pos.get("exit_type") not in ("no_price_data_timeout",) else pnl
-                eq_pool.close_stake(stk, pnl_adj)
+                was_probe1 = pos.get("drawdown_probe", False)
+                eq_pool.close_stake(stk, pnl_adj, is_probe=was_probe1)
+                if was_probe1 and eq_pool.probe_hard_stopped:
+                    print(f"[shadow_compound_sim] DRAWDOWN PROBE HARD-STOPPED: "
+                          f"{eq_pool.consecutive_probe_losses} consecutive losing probes "
+                          f"(cap={DRAWDOWN_PROBE_MAX_CONSECUTIVE_LOSSES}) -- probing paused, "
+                          f"equity=${eq_pool.equity:,.2f}. Call reset_probe_hard_stop() "
+                          f"manually once ready to try again.", flush=True)
+                    _append_shadow({"event": "drawdown_probe_hard_stopped", "ts": now,
+                                     "consecutive_probe_losses": eq_pool.consecutive_probe_losses,
+                                     "equity": eq_pool.equity})
                 win = pnl_adj > 0
                 stats["wins" if win else "losses"] += 1
                 _append_shadow({"event": "close", "ts": now, "chain": chain, "addr": addr,
@@ -747,7 +843,7 @@ def main():
                     # silently throw that real, already-realized pnl away exactly like the bug just
                     # fixed on the normal write-off path.
                     real_pnl = round(pos.get("proceeds_usd", 0.0) - stk, 2)
-                    eq_pool.close_stake(stk, real_pnl)
+                    eq_pool.close_stake(stk, real_pnl, is_probe=pos.get("drawdown_probe", False))
                     stats["stuck_no_price"] += 1
                     _append_shadow({"event": "close", "ts": now, "chain": chain, "addr": addr,
                                      "exit_type": "hard_cap_force_close",
@@ -868,7 +964,7 @@ def main():
                                     pos["price_trace"].append({"ts": now, "mult": round(_last_gasp_mc / pos["entry_mcap"], 4)})
                                     continue
                                 real_pnl = round(pos["proceeds_usd"] - stk, 2)
-                                eq_pool.close_stake(stk, real_pnl)
+                                eq_pool.close_stake(stk, real_pnl, is_probe=pos.get("drawdown_probe", False))
                                 stats["stuck_no_price"] += 1
                                 _append_shadow({"event": "close", "ts": now, "chain": chain, "addr": addr,
                                                  "exit_type": "no_price_data_timeout",

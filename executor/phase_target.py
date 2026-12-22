@@ -130,7 +130,7 @@ PHASES = {
 def _state() -> dict:
     v = state.get_value(PHASE_KEY)
     return v if isinstance(v, dict) else {"current": None, "started_ts": None, "peak_equity": 0.0,
-                                           "paused": False, "events": [],
+                                           "paused": False, "pause_reason": None, "events": [],
                                            "window_started_ts": {}}
 
 
@@ -237,6 +237,7 @@ def start_phase(phase: str, now: Optional[float] = None) -> dict:
     d["started_ts"] = now
     d["peak_equity"] = combined_equity(phase)
     d["paused"] = False
+    d["pause_reason"] = None
     d["window_started_ts"] = windows
     d.setdefault("events", []).append({"ts": now, "type": "phase_started", "phase": phase,
                                         "start_equity": d["peak_equity"]})
@@ -307,7 +308,8 @@ def check(now: Optional[float] = None) -> dict:
 
     def _mutate(d):
         d = d if isinstance(d, dict) else {"current": None, "started_ts": None, "peak_equity": 0.0,
-                                            "paused": False, "events": [], "window_started_ts": {}}
+                                            "paused": False, "pause_reason": None, "events": [],
+                                            "window_started_ts": {}}
         phase = d.get("current")
         if not phase or phase not in PHASES:
             return d
@@ -348,6 +350,7 @@ def check(now: Optional[float] = None) -> dict:
         was_paused = d.get("paused", False)
         if _real_read_ok and not was_paused and peak > 0 and eq <= floor:
             d["paused"] = True
+            d["pause_reason"] = "drawdown"
             ev = {"ts": now, "type": "drawdown_pause", "phase": phase, "equity": eq,
                   "peak_equity": peak, "floor": round(floor, 2)}
             d.setdefault("events", []).append(ev)
@@ -358,8 +361,12 @@ def check(now: Optional[float] = None) -> dict:
                               f"${peak:,.2f}). New entries paused -- open positions keep managing "
                               f"normally. Will resume automatically once equity recovers above the floor.",
                               {"Equity": f"${eq:,.2f}", "Floor": f"${floor:,.2f}", "Peak": f"${peak:,.2f}"}, now)
-        elif _real_read_ok and was_paused and eq > floor:
+        elif _real_read_ok and was_paused and eq > floor and d.get("pause_reason") == "drawdown":
+            # 22 Dec 2026 (Ali, pause-reason fix): only auto-resume a pause THIS code caused --
+            # never auto-clear a target_hit hard-stop just because equity also happens to be
+            # above the (now much higher, post-target) drawdown floor.
             d["paused"] = False
+            d["pause_reason"] = None
             ev = {"ts": now, "type": "drawdown_resume", "phase": phase, "equity": eq, "floor": round(floor, 2)}
             d.setdefault("events", []).append(ev)
             fired.append(ev)
@@ -374,6 +381,7 @@ def check(now: Optional[float] = None) -> dict:
             d.setdefault("events", []).append(ev)
             fired.append(ev)
             d["paused"] = True   # stop taking new trades immediately -- Ali's explicit requirement
+            d["pause_reason"] = "target_hit"   # hard stop -- never auto-resumed, see is_paused()
             cashed = min(p["cashout_usd"], eq) if p.get("cashout_usd") is not None else None
             reseed = p.get("reseed_usd")
             next_phase = p.get("next")
@@ -420,3 +428,13 @@ def is_paused(now: Optional[float] = None) -> bool:
     target has already been hit. Call this from books.can_open() alongside its other checks."""
     d = _state()
     return bool(d.get("paused", False)) if d.get("current") in PHASES else False
+
+
+def pause_reason(now: Optional[float] = None) -> Optional[str]:
+    """22 Dec 2026 (Ali, pause-reason fix): 'drawdown' | 'target_hit' | None. A caller wiring
+    is_paused() into real entry gating should check this before refusing a reduced-size probe
+    trade: a 'drawdown' pause may allow one (see shadow_compound_sim_v3.py's mirrored fix,
+    same date) once no positions are open; a 'target_hit' pause is Ali's explicit hard stop and
+    must NEVER be probed around -- stays fully paused until he manually starts the next phase."""
+    d = _state()
+    return d.get("pause_reason") if d.get("current") in PHASES else None

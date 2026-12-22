@@ -16,6 +16,7 @@ import time
 from typing import Optional
 
 import state
+import reasoning_log
 
 
 def _key(chain: str, token: str) -> str:
@@ -130,6 +131,32 @@ def record_fill(chain: str, token: str, amount_tokens: Optional[float], tx_signa
     pos["amount_tokens"] = pos.get("amount_tokens", 0.0) + amount_tokens
     pos["fill_status"] = "confirmed"
     state.set_value(_key(chain, token), pos)
+    # 22 Dec 2026 (Ali, explicit: real base/robinhood_chain execution needs the same per-trade
+    # REASONING LOG coverage paper_ledger.py already has -- found live that real trades here
+    # were completely invisible in logs/trade_reasons.jsonl, only solana/paper showed up, because
+    # live-armed base/robinhood_chain entries go through THIS file (position_state.py), never
+    # paper_ledger.py, per Ali's 14 Nov 2026 explicit "no paper traces for those chains"
+    # instruction. record_fill() with a confirmed amount is the genuine, on-chain-confirmed OPEN
+    # moment (record_stage_entry() fires earlier, before the buy is even attempted, so it is not
+    # the right point to log an open). Logged once per (chain, token) real position -- guarded by
+    # _reasoning_logged so a position with 2 stages (stage1 then stage2) doesn't double-log.
+    # Logging only, same try/except-wrapped, pytest-guarded convention reasoning_log.py itself
+    # already uses -- a failure here can never affect the real fill it just recorded.
+    try:
+        if not pos.get("_reasoning_logged_open"):
+            stages = pos.get("stages") or {}
+            any_stage = next(iter(stages.values()), {}) if stages else {}
+            reasoning_log.log_open(
+                f"real:{chain}:{token}", chain, token, "real_position_state",
+                None, pos.get("total_usd"), any_stage.get("entry_mcap"),
+                any_stage.get("signal"), None,
+                f"real fill confirmed via position_state, stages={list(stages.keys())}, "
+                f"signal={any_stage.get('signal')!r}, reason={any_stage.get('reason')!r}",
+            )
+            pos["_reasoning_logged_open"] = True
+            state.set_value(_key(chain, token), pos)
+    except Exception:  # noqa: BLE001 -- logging must never affect a real fill
+        pass
 
 
 def mark_stage_buy_failed(chain: str, token: str, stage: str, reason: str = ""):
@@ -185,6 +212,19 @@ def close_position(chain: str, token: str, reason: str, exit_usd: Optional[float
         pos["pnl_usd"] = exit_usd + trim_proceeds - pos["total_usd"]
     state.set_value(_key(chain, token), pos)
     _record_deployer_outcome_for_close(chain, token, pos, reason)
+    # 22 Dec 2026 (Ali, explicit: real reasoning-log coverage for position_state.py too):
+    # logging-only, try/except-wrapped, same convention as every other reasoning_log.py call --
+    # never lets a logging failure affect the real close that already happened above.
+    try:
+        reasoning_log.log_close(
+            f"real:{chain}:{token}", chain, token, "real_position_state",
+            "close", reason, pos.get("pnl_usd"),
+            round(100.0 * pos["pnl_usd"] / pos["total_usd"], 2)
+            if pos.get("pnl_usd") is not None and pos.get("total_usd") else None,
+            pos.get("opened_ts"),
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return pos
 
 
