@@ -124,6 +124,17 @@ CONFIRM_CHECK_ENABLED = os.environ.get("SHADOW_CONFIRM_CHECK", "1").strip() != "
 # the floor). Raised to 65% -- cuts stall rate to ~1% for ~1 extra day of climb time. Matches
 # the same tuning just applied to executor/phase_target.py's PHASES dict (real system).
 DRAWDOWN_PAUSE_PCT = float(os.environ.get("SHADOW_DRAWDOWN_PAUSE_PCT", "0.65"))
+# 24 Dec 2026 (Ali, explicit instruction -- drawdown-pause/probe was firing from the very
+# first dollar, shrinking every trade down to a flat ~5%/$5 crawl instead of the aggressive
+# Curve-C compounding the system was actually funded and designed to run. Ali's own words:
+# "This is a point of concern when our balance has grown and it should be implemented then.
+# For instance, if the balance has grown over $5,000, then you can have this drawdown pause
+# in case of losses as a recovery mechanism." $5,000 is also literally the existing Curve-C
+# tier boundary (_CURVE_C_BANDS above: 25%/20% below it, 10%/5% above it) -- same number,
+# same reasoning: only worth protecting a balance that's grown large enough to matter. Below
+# this threshold the whole pause/probe mechanism is inert: update_drawdown_state() can never
+# set paused=True, so next_stake() always falls through to pure Curve-C sizing, uninterrupted.
+DRAWDOWN_GATE_MIN_PEAK_EQUITY_USD = float(os.environ.get("SHADOW_DRAWDOWN_GATE_MIN_PEAK_EQUITY_USD", "5000.0"))
 # 22 Dec 2026 (Ali, found live: equity stuck at $130.63 for 18 days straight, Dec 4-22):
 # the pause-only breaker above has NO recovery path once every open position has closed --
 # next_stake() returned a flat 0.0 while paused, so equity could never move, so it could
@@ -176,9 +187,20 @@ class _ShadowEquity:
     def update_drawdown_state(self):
         """Call once per loop before sizing/opening decisions. Updates peak-equity tracking
         and fires pause/resume -- pause-only, never force-closes anything, matching the real
-        system's phase_target.py design exactly."""
+        system's phase_target.py design exactly.
+
+        24 Dec 2026 (Ali, explicit): inert below DRAWDOWN_GATE_MIN_PEAK_EQUITY_USD ($5,000
+        peak equity) -- the account has to have actually grown into a balance worth
+        protecting before this breaker is allowed to engage at all. Below that, the
+        system runs pure aggressive Curve-C compounding with no pause/probe interference,
+        exactly as originally designed."""
         eq = self.equity
         self.peak_equity = max(self.peak_equity, eq)
+        if self.peak_equity < DRAWDOWN_GATE_MIN_PEAK_EQUITY_USD:
+            # Gate not yet unlocked -- never pause, never probe, stay in pure Curve-C mode.
+            was_paused = self.paused
+            self.paused = False
+            return was_paused, False, 0.0
         floor = self.peak_equity * DRAWDOWN_PAUSE_PCT if self.peak_equity > 0 else 0.0
         was_paused = self.paused
         if not was_paused and self.peak_equity > 0 and eq <= floor:
