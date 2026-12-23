@@ -13,6 +13,27 @@ REM start the shadow sim -> show the status check so you SEE the result
 REM instead of having to guess.
 cd /d "%~dp0"
 
+REM 24 Dec 2026 (Claude, real incident confirmed on Ali's machine via tasklist: 9 leftover
+REM cmd.exe wrapper windows + stacked python.exe workers after several restarts -- traced to
+REM this restart running NON-elevated, so Stop-Process -Force in stop_all.ps1 could not touch
+REM an elevated leftover and silently failed). Fail fast, right here at Step 1, instead of
+REM three steps in -- same elevation check stop_all.ps1 now also makes on its own, as a
+REM second line of defense if this one is ever skipped.
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo ================================================================
+    echo   STOP: this window is NOT running as Administrator.
+    echo   Killing an elevated GemAlert process from here will silently fail,
+    echo   leaving it running -- this caused the stacked-process bug on
+    echo   23 and 24 Dec 2026.
+    echo.
+    echo   Close this window. Right-click restart_everything.bat and choose
+    echo   "Run as administrator", then run it again.
+    echo ================================================================
+    pause
+    exit /b 1
+)
+
 echo ================================================================
 echo   STEP 1 of 4: Pulling latest code
 echo ================================================================
