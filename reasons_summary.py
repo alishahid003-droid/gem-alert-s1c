@@ -25,20 +25,42 @@ REAL_CHAINS = ("base", "robinhood_chain")
 SOLANA_CHAINS = ("solana",)
 
 
+# 24 Dec 2026 (Ali: "why does this take forever / why does solana flood the screen" --
+# root cause of the slow part: at 171MB/~201k lines, _load_rows() used to run
+# json.loads() on EVERY line including ~201k "eval"/SKIP rows, to compute 3 summary
+# counts that a cheap substring check can give just as correctly. Confirmed via direct
+# measurement: full parse of all lines took 2m34s; eval/enter/skip rows are 201,229 of
+# ~201,935 total lines (99.65%) and none of their fields are used anywhere except those
+# 3 counts. Fixed: only fully json.loads() a line when it is an open/close row (706 of
+# ~201,935 lines) -- eval rows are counted with a cheap string check, never parsed.
 def _load_rows(path):
+    """Returns (rows, eval_counts) where rows is the list of parsed open/close dicts
+    (everything the rest of this script actually needs) and eval_counts is
+    {"n_eval": int, "n_enter": int, "n_skip": int}, computed via a cheap substring
+    check without ever parsing an eval row's full JSON."""
     rows = []
+    n_eval = n_enter = n_skip = 0
     if not os.path.exists(path):
-        return rows
+        return rows, {"n_eval": 0, "n_enter": 0, "n_skip": 0}
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
+            if '"kind": "eval"' in line:
+                n_eval += 1
+                if '"decision": "ENTER"' in line:
+                    n_enter += 1
+                elif '"decision": "SKIP"' in line:
+                    n_skip += 1
+                continue
             line = line.strip()
             if not line:
+                continue
+            if '"kind": "open"' not in line and '"kind": "close"' not in line:
                 continue
             try:
                 rows.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-    return rows
+    return rows, {"n_eval": n_eval, "n_enter": n_enter, "n_skip": n_skip}
 
 
 def _join_open_close(rows):
@@ -174,15 +196,42 @@ def _print_section(section_title, closed_trades):
     print("=" * 72)
 
 
+def _print_collapsed_summary(section_title, closed_trades):
+    """24 Dec 2026 (Ali: solana's full close-reason breakdown -- hundreds of near-unique
+    lines, since it has 16x more historical closes than real execution -- was drowning out
+    the screen on every restart, even though solana is paper-only pattern tracking that
+    is not finalized and has no identified winning filter yet. Real execution (the thing
+    that actually matters every restart) was getting buried under it. This prints ONE
+    compact overall line instead of the full by-module/by-chain/by-signal/by-combo/
+    by-close-reason breakdown -- full detail is still one flag away (--full), nothing is
+    hidden or deleted, it is just not the default view anymore."""
+    print("\n" + "=" * 72)
+    print(f"  {section_title}")
+    print("=" * 72)
+    if not closed_trades:
+        print("  (no closed trades yet in this section)")
+        print("=" * 72)
+        return
+    overall = _stats(closed_trades)
+    print(f"  n={overall['n']}  win_rate={overall['win_rate']}%  "
+          f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
+    if overall["n"] < MIN_SAMPLE:
+        print(f"  [SAMPLE TOO SMALL -- under {MIN_SAMPLE} trades, do not trust this rate]")
+    if overall.get("excluded_corrupted"):
+        print(f"  NOTE: {overall['excluded_corrupted']} known-corrupted historical row(s) "
+              f"excluded from avg/net above.")
+    print("  (full by-module/chain/signal/close-reason breakdown: run with --full)")
+    print("=" * 72)
+
+
 def main():
-    rows = _load_rows(_LOG_PATH)
-    if not rows:
+    show_full = "--full" in sys.argv[1:]
+    rows, eval_counts = _load_rows(_LOG_PATH)
+    n_eval, n_enter, n_skip = eval_counts["n_eval"], eval_counts["n_enter"], eval_counts["n_skip"]
+    if not rows and n_eval == 0:
         print(f"No data yet in {_LOG_PATH} -- nothing to summarize.")
         return 0
 
-    n_eval = sum(1 for r in rows if r.get("kind") == "eval")
-    n_enter = sum(1 for r in rows if r.get("kind") == "eval" and r.get("decision") == "ENTER")
-    n_skip = sum(1 for r in rows if r.get("kind") == "eval" and r.get("decision") == "SKIP")
     n_open = sum(1 for r in rows if r.get("kind") == "open")
     n_close = sum(1 for r in rows if r.get("kind") == "close")
 
@@ -203,7 +252,11 @@ def main():
     other_closed = [t for t in closed if t.get("chain") not in REAL_CHAINS and t.get("chain") not in SOLANA_CHAINS]
 
     _print_section("REAL EXECUTION (base/robinhood_chain) -- real money, real trades", real_closed)
-    _print_section("SOLANA PATTERN TRACKING (paper only, not real) -- never touches real equity", solana_closed)
+    solana_title = "SOLANA PATTERN TRACKING (paper only, not real) -- never touches real equity"
+    if show_full:
+        _print_section(solana_title, solana_closed)
+    else:
+        _print_collapsed_summary(solana_title, solana_closed)
     if other_closed:
         _print_section("OTHER / UNEXPECTED CHAINS -- should not normally appear, check source", other_closed)
 
