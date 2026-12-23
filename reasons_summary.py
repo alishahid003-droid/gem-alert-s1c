@@ -69,19 +69,41 @@ def _join_open_close(rows):
     return joined
 
 
+# 24 Dec 2026 (Ali, found live: reasons_summary.py combined total showed net=$9,527,963.37
+# and avg_pnl=$25,681.84 -- real data confirmed these come from 3 known-historical corrupted
+# rows (pre-dating the 23 Dec 2026 MAX_SELL_MULT fix in executor/paper_ledger.py, deliberately
+# left un-rewritten in the raw log per standing policy on not rewriting history). Those 3 rows
+# alone are pnl_usd=4,637,251.46 / 1,406,684.50 / 3,487,205.47 -- impossible outcomes from
+# $14-91 stakes, already root-caused and already fixed going forward. This filter stops them
+# (or anything like them) from silently distorting every stats report's averages/totals,
+# without ever touching the raw trade_reasons.jsonl file itself.
+STATS_SANITY_MAX_ABS_PNL_USD = 50_000.0  # far above the real historical max win (~$1,348 on the
+# legitimate 204.6x multibagger), far below any corrupted row -- same reasoning as MAX_SELL_MULT.
+
+
 def _stats(trades):
     n = len(trades)
     if n == 0:
-        return {"n": 0, "win_rate": None, "avg_pnl_usd": None, "avg_pnl_pct": None, "net_pnl_usd": 0.0}
+        return {"n": 0, "win_rate": None, "avg_pnl_usd": None, "avg_pnl_pct": None, "net_pnl_usd": 0.0,
+                "excluded_corrupted": 0}
     wins = sum(1 for t in trades if t.get("win"))
-    pnl_usd_vals = [t["pnl_usd"] for t in trades if t.get("pnl_usd") is not None]
-    pnl_pct_vals = [t["pnl_pct"] for t in trades if t.get("pnl_pct") is not None]
+    sane_trades = []
+    excluded = 0
+    for t in trades:
+        pnl = t.get("pnl_usd")
+        if pnl is not None and abs(pnl) > STATS_SANITY_MAX_ABS_PNL_USD:
+            excluded += 1
+            continue
+        sane_trades.append(t)
+    pnl_usd_vals = [t["pnl_usd"] for t in sane_trades if t.get("pnl_usd") is not None]
+    pnl_pct_vals = [t["pnl_pct"] for t in sane_trades if t.get("pnl_pct") is not None]
     return {
         "n": n,
         "win_rate": round(100.0 * wins / n, 1),
         "avg_pnl_usd": round(sum(pnl_usd_vals) / len(pnl_usd_vals), 2) if pnl_usd_vals else None,
         "avg_pnl_pct": round(sum(pnl_pct_vals) / len(pnl_pct_vals), 1) if pnl_pct_vals else None,
         "net_pnl_usd": round(sum(pnl_usd_vals), 2) if pnl_usd_vals else 0.0,
+        "excluded_corrupted": excluded,
     }
 
 
@@ -98,8 +120,9 @@ def _print_group(title, grouped):
     rows.sort(key=lambda kv: kv[1]["n"], reverse=True)
     for key, s in rows:
         flag = "  [SAMPLE TOO SMALL -- under 30 trades, do not trust this rate]" if s["n"] < MIN_SAMPLE else ""
+        excl = f"  [{s['excluded_corrupted']} corrupted row(s) excluded from avg/net]" if s.get("excluded_corrupted") else ""
         print(f"  {key!s:<60} n={s['n']:<5} win_rate={s['win_rate']}%  "
-              f"avg_pnl=${s['avg_pnl_usd']} ({s['avg_pnl_pct']}%)  net=${s['net_pnl_usd']}{flag}")
+              f"avg_pnl=${s['avg_pnl_usd']} ({s['avg_pnl_pct']}%)  net=${s['net_pnl_usd']}{flag}{excl}")
 
 
 def _print_section(section_title, closed_trades):
@@ -141,6 +164,11 @@ def _print_section(section_title, closed_trades):
     print("---------------")
     print(f"  n={overall['n']}  win_rate={overall['win_rate']}%  "
           f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
+    if overall["excluded_corrupted"]:
+        print(f"  NOTE: {overall['excluded_corrupted']} known-corrupted historical row(s) "
+              f"excluded from avg/net above (not deleted from the log, just excluded from "
+              f"this stats view) -- pnl_usd magnitude over ${STATS_SANITY_MAX_ABS_PNL_USD:,.0f} "
+              f"is treated as a pre-23-Dec-2026 price-feed-glitch artifact, not a real trade.")
     if overall["n"] < MIN_SAMPLE:
         print(f"  [SAMPLE TOO SMALL -- under {MIN_SAMPLE} trades, do not trust this rate]")
     print("=" * 72)
@@ -187,6 +215,10 @@ def main():
           f"avg_pnl=${overall['avg_pnl_usd']} ({overall['avg_pnl_pct']}%)  net=${overall['net_pnl_usd']}")
     if overall["n"] < MIN_SAMPLE:
         print(f"  [SAMPLE TOO SMALL -- under {MIN_SAMPLE} trades, do not trust this rate]")
+    if overall["excluded_corrupted"]:
+        print(f"  NOTE: {overall['excluded_corrupted']} known-corrupted historical row(s) "
+              f"excluded from avg/net above -- see MAX_SELL_MULT / STATS_SANITY_MAX_ABS_PNL_USD "
+              f"notes. Not deleted from the log, just excluded from this stats view.")
     print("=" * 72)
     return 0
 
