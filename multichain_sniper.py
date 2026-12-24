@@ -143,7 +143,17 @@ RHC_CANDIDATES = ("robinhood-chain", "robinhood", "robinhood_chain")
 # trade-disabled chain, competing with base/robinhood_chain for the same already-at-ceiling
 # budget. layer17_early_entry.py's own solana pipeline is confirmed separate (no import of this
 # file or GT_SLUGS) and is unaffected by this change.
-DISABLED_CHAINS = {c.strip() for c in os.environ.get("MC_DISABLED_CHAINS", "bsc,solana").split(",") if c.strip()}
+# 25 Dec 2026 (Ali-requested train/test re-validation): base re-disabled. The growth+volume
+# gate above (91.7% win / +$493.02, documented 28 Oct) is still active in code but is no
+# longer delivering those results -- full real-chain re-validation on 19 Nov-24 Dec data
+# (108 trades, chronological 60/40 split) found base's actual weekly win rate ranging
+# 0%-37.5%, never near 91.7%, including its single largest week (n=68, 30 Nov) at only
+# 5.9%. No other filter dimension (mcap/liq ratio, n_confirmations, age) survived
+# train/test validation for base either -- nothing clean enough to re-fit the gate to.
+# Pausing base entirely rather than guessing at a replacement; re-enable (remove "base"
+# below) only once a genuinely validated base-specific pattern is found, the same bar
+# robinhood_chain and base itself were held to on 28 Oct.
+DISABLED_CHAINS = {c.strip() for c in os.environ.get("MC_DISABLED_CHAINS", "bsc,solana,base").split(",") if c.strip()}
 # 9 Nov 2026 (Claude, dead-on-arrival guard -- see act()'s own comment for the full incident
 # review): scoped to the chains the real incidents happened on. robinhood_chain already has
 # fetch_dexscreener_batch's GT fallback (e55d07a, 27 Oct) -- that fix alone did NOT fully close
@@ -458,6 +468,23 @@ class Scanner:
         # larger sample finds a real age interaction again.
         if rhc and age_min < _f("MC_RHC_MIN_AGE_MIN", 0.0):
             return None
+        # 25 Dec 2026 (Ali-requested train/test re-validation): full real-chain history
+        # (19 Nov-24 Dec, 325 robinhood_chain trades, chronological 60/40 split) shows a
+        # genuine, out-of-sample-confirmed age-window effect, distinct from the 28 Oct
+        # finding above (which used a much smaller n=48 sample and did not hold up):
+        #   age 2-5min:   train n=56  53.6% win / +62.9% avg pct   test n=31  54.8% win / +29.4% avg pct
+        #   age 5-15min:  train n=112 35.7% win / +27.9% avg pct   test n=81  22.2% win / +1.6%  avg pct (decaying)
+        #   age 15min+:   train n=20  20.0% win / +4.4%  avg pct   test n=18  33.3% win / +4.9%  avg pct
+        # The 2-5min band holds on BOTH halves (train and test agree); the 5-15min band is
+        # consistently the weak one on both halves. Gated as an env override so it can be
+        # tuned/disabled without a code change, same convention as MC_RHC_MIN_AGE_MIN above.
+        # Default: reject the 5-15min band only (leaves <2min and 15min+ untouched, since
+        # neither showed a clean enough out-of-sample edge in either direction to gate on).
+        if rhc and not _f("MC_RHC_AGE_WINDOW_DISABLE", 0.0):
+            _rhc_age_lo = _f("MC_RHC_AGE_WINDOW_REJECT_LO", 5.0)
+            _rhc_age_hi = _f("MC_RHC_AGE_WINDOW_REJECT_HI", 15.0)
+            if _rhc_age_lo <= age_min < _rhc_age_hi:
+                return None
         conf = []
         b, s = p.get("buys5"), p.get("sells5")
         if b is not None and s is not None and b >= _f("MC_MIN_BUYS5", 12) and b >= 1.3 * max(s, 1):

@@ -92,17 +92,21 @@ def test_robinhood_chain_requires_30k_entry_mcap():
     Floor lowered to $30k: n=71 trades/48 coins, 45.1% win trade-level, net +$220.82 -- bigger
     and more trustworthy than the eroded >=50k slice. Below 30k entry mcap, robinhood_chain
     trades are refused outright."""
+    # 25 Dec 2026: created_ago=120 (2min) keeps these outside the new MC_RHC_AGE_WINDOW
+    # 5-15min reject band (see test_robinhood_chain_age_window_rejects_5_to_15min) -- this
+    # test is about the mcap floor, not age, so it's pinned clear of that window.
     sc = m.Scanner()
-    assert sc.evaluate(_pool(addr="0xrh29k", chain="robinhood_chain", mcap=29_999.0, liq=25_000.0), 10_000.0) is None
+    assert sc.evaluate(_pool(addr="0xrh29k", chain="robinhood_chain", mcap=29_999.0, liq=25_000.0, created_ago=120), 10_000.0) is None
     # liq=25_000 keeps mcap/liq under the 11 Nov 2026 MC_MAX_MCAP_LIQ_RATIO=1.4 gate (ratio 1.2x at 30k)
-    d = sc.evaluate(_pool(addr="0xrh30k", chain="robinhood_chain", mcap=30_000.0, liq=25_000.0), 10_000.0)
+    d = sc.evaluate(_pool(addr="0xrh30k", chain="robinhood_chain", mcap=30_000.0, liq=25_000.0, created_ago=120), 10_000.0)
     assert d and d["chain"] == "robinhood_chain"
 
 
 def test_robinhood_chain_mcap_floor_env_override(monkeypatch):
     monkeypatch.setenv("MC_RHC_MIN_MCAP_USD", "10000")
     sc = m.Scanner()
-    d = sc.evaluate(_pool(addr="0xrh12k", chain="robinhood_chain", mcap=12_000.0), 10_000.0)
+    # created_ago=120 (2min): outside the new MC_RHC_AGE_WINDOW 5-15min reject band -- not under test here.
+    d = sc.evaluate(_pool(addr="0xrh12k", chain="robinhood_chain", mcap=12_000.0, created_ago=120), 10_000.0)
     assert d and d["chain"] == "robinhood_chain"
 
 
@@ -117,18 +121,20 @@ def test_robinhood_chain_rejects_50k_plus_entry_mcap():
     still-strong $30-50k band (where old and new data agree) stays open; only $50k+ is newly
     excluded."""
     sc = m.Scanner()
+    # created_ago=120 (2min): outside the new MC_RHC_AGE_WINDOW 5-15min reject band -- not under test here.
     # liq=40_000 keeps mcap/liq under 1.4 at 49_999 (ratio ~1.25x); 50k still refused on its OWN gate
-    d = sc.evaluate(_pool(addr="0xrh49k", chain="robinhood_chain", mcap=49_999.0, liq=40_000.0), 10_000.0)
+    d = sc.evaluate(_pool(addr="0xrh49k", chain="robinhood_chain", mcap=49_999.0, liq=40_000.0, created_ago=120), 10_000.0)
     assert d and d["chain"] == "robinhood_chain"
-    assert sc.evaluate(_pool(addr="0xrh50k", chain="robinhood_chain", mcap=50_000.0, liq=40_000.0), 10_000.0) is None
+    assert sc.evaluate(_pool(addr="0xrh50k", chain="robinhood_chain", mcap=50_000.0, liq=40_000.0, created_ago=120), 10_000.0) is None
 
 
 def test_robinhood_chain_mcap_ceiling_env_override(monkeypatch):
     monkeypatch.setenv("MC_RHC_MAX_MCAP_USD_FLOOR", "40000")
     sc = m.Scanner()
-    assert sc.evaluate(_pool(addr="0xrh45k", chain="robinhood_chain", mcap=45_000.0, liq=35_000.0), 10_000.0) is None
+    # created_ago=120 (2min): outside the new MC_RHC_AGE_WINDOW 5-15min reject band -- not under test here.
+    assert sc.evaluate(_pool(addr="0xrh45k", chain="robinhood_chain", mcap=45_000.0, liq=35_000.0, created_ago=120), 10_000.0) is None
     # liq=30_000 keeps mcap/liq under 1.4 at 35k (ratio ~1.17x)
-    d = sc.evaluate(_pool(addr="0xrh35k", chain="robinhood_chain", mcap=35_000.0, liq=30_000.0), 10_000.0)
+    d = sc.evaluate(_pool(addr="0xrh35k", chain="robinhood_chain", mcap=35_000.0, liq=30_000.0, created_ago=120), 10_000.0)
     assert d and d["chain"] == "robinhood_chain"
 
 
@@ -153,6 +159,54 @@ def test_robinhood_chain_age_floor_env_override(monkeypatch):
     assert sc.evaluate(_pool(addr="0xrhquick", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0, created_ago=90), 10_000.0) is None
     d = sc.evaluate(_pool(addr="0xrhold", chain="robinhood_chain", mcap=40_000.0, liq=32_000.0, created_ago=130), 10_000.0)
     assert d and d["chain"] == "robinhood_chain"
+
+
+def test_robinhood_chain_age_window_rejects_5_to_15min():
+    """25 Dec 2026 (Ali-requested train/test re-validation): full real-chain history (19
+    Nov-24 Dec, 325 robinhood_chain trades, chronological 60/40 split) found a genuine,
+    out-of-sample-confirmed age-window effect -- age 2-5min is strong and holds on both
+    halves (train 53.6% win/+62.9% avg pct, test 54.8%/+29.4%), age 5-15min is consistently
+    the weak band on both halves (train 35.7%/+27.9%, test 22.2%/+1.6%, decaying), and
+    15min+ shows no clean edge either way. Default gate rejects only the 5-15min band."""
+    sc = m.Scanner()
+    # liq set so mcap/liq stays under the 1.4 MC_MAX_MCAP_LIQ_RATIO gate at mcap=40_000.
+    # 4min old (240s) -- inside the validated 2-5min band, should pass.
+    d_good = sc.evaluate(_pool(addr="0xrh4min", chain="robinhood_chain", mcap=40_000.0,
+                                liq=32_000.0, created_ago=240), 10_000.0)
+    assert d_good and d_good["chain"] == "robinhood_chain"
+
+    # 8min old (480s) -- inside the 5-15min reject band, should be refused.
+    assert sc.evaluate(_pool(addr="0xrh8min", chain="robinhood_chain", mcap=40_000.0,
+                              liq=32_000.0, created_ago=480), 10_000.0) is None
+
+    # 20min old (1200s) -- outside the reject band (15min+), should pass on its own merits.
+    d_old = sc.evaluate(_pool(addr="0xrh20min", chain="robinhood_chain", mcap=40_000.0,
+                               liq=32_000.0, created_ago=1200), 10_000.0)
+    assert d_old and d_old["chain"] == "robinhood_chain"
+
+
+def test_robinhood_chain_age_window_env_override(monkeypatch):
+    """The 5-15min reject band is tunable (MC_RHC_AGE_WINDOW_REJECT_LO/HI) and can be fully
+    disabled (MC_RHC_AGE_WINDOW_DISABLE) without a code change, same convention as the
+    retired MC_RHC_MIN_AGE_MIN gate above."""
+    monkeypatch.setenv("MC_RHC_AGE_WINDOW_DISABLE", "1")
+    sc = m.Scanner()
+    # 8min old would normally be refused -- disabled here, so it passes through.
+    d = sc.evaluate(_pool(addr="0xrh8mindisabled", chain="robinhood_chain", mcap=40_000.0,
+                           liq=32_000.0, created_ago=480), 10_000.0)
+    assert d and d["chain"] == "robinhood_chain"
+
+
+def test_robinhood_chain_age_window_does_not_affect_base():
+    """The age-window gate is scoped to robinhood_chain only -- a base-chain pool at the
+    same 8min age must be judged purely on base's own growth+volume gate, never refused by
+    this robinhood_chain-only gate."""
+    sc, later, t2 = _base_pool(addr="0xbase8min", now=10_000.0)
+    # _base_pool's own helper already proves this base pool qualifies on growth+volume at
+    # t2 = now+45s (well inside what would be the 5-15min window if this gate applied to
+    # base, which it must not).
+    d = sc.evaluate(later, t2)
+    assert d and d["chain"] == "base"
 
 
 def test_robinhood_chain_young_weak_conf_rejected_by_default():
@@ -197,11 +251,19 @@ def test_robinhood_chain_young_weak_conf_env_disable(monkeypatch):
     assert d and d["chain"] == "robinhood_chain"
 
 
-def test_robinhood_chain_young_weak_conf_does_not_affect_base_or_older_coins():
+def test_robinhood_chain_young_weak_conf_does_not_affect_base_or_older_coins(monkeypatch):
     """The gate is scoped to robinhood_chain only, and only to age<5min. A base-chain pool
     with the same weak confirmations, and a robinhood_chain pool old enough (5min+) with the
     same weak confirmations, must both be judged purely on the existing len(conf)>=3 floor,
-    not rejected by this new gate."""
+    not rejected by this new gate.
+
+    25 Dec 2026: disables the new MC_RHC_AGE_WINDOW gate for this test -- the 6min-old
+    (created_ago=360) robinhood_chain fixture below is deliberately inside that gate's
+    5-15min reject band (unrelated to what THIS test checks, which is the older
+    young-weak-conf gate's scoping), so it would otherwise fail here for a reason that
+    has nothing to do with this test's own assertion. See
+    test_robinhood_chain_age_window_rejects_5_to_15min for that gate's own coverage."""
+    monkeypatch.setenv("MC_RHC_AGE_WINDOW_DISABLE", "1")
     sc1 = m.Scanner()
     # base chain, weak confirmations, young -- passes the generic len(conf)>=3 floor
     # (buyers + volume = 2 tags is NOT enough on its own -- bump to 3 so only the NEW gate's
@@ -385,11 +447,21 @@ def test_disabled_chains_default_excludes_bsc_and_solana():
     win), so this only stops POLLING it (wasted GeckoTerminal call volume on an already
     trade-disabled chain, competing with base/robinhood_chain for the same at-ceiling budget).
     layer17_early_entry.py's own solana pipeline is a separate module (no import of this file
-    or GT_SLUGS) and is unaffected."""
-    assert m.DISABLED_CHAINS == {"bsc", "solana"}
+    or GT_SLUGS) and is unaffected.
+
+    25 Dec 2026 (Ali-requested train/test re-validation): base re-disabled. Its growth+volume
+    gate (91.7% win/+$493.02, documented 28 Oct) is still in code but a full re-validation on
+    19 Nov-24 Dec real-chain data found base's actual weekly win rate ranging 0%-37.5%, never
+    near 91.7%. No other filter dimension survived train/test validation for base either, so
+    it is paused (not patched with an unvalidated replacement) pending a genuinely re-proven
+    base-specific pattern. See multichain_sniper.py's own DISABLED_CHAINS comment for the
+    full numbers."""
+    assert m.DISABLED_CHAINS == {"bsc", "solana", "base"}
     # robinhood_chain is resolved dynamically at runtime (resolve_rhc()), not in GT_SLUGS.
+    # 25 Dec 2026: base now disabled too, so GT_SLUGS (bsc/base only, per GT_SLUGS's own
+    # definition) has nothing left once DISABLED_CHAINS is applied.
     slugs = {c: s for c, s in m.GT_SLUGS.items() if c not in m.DISABLED_CHAINS}
-    assert slugs == {"base": "base"}
+    assert slugs == {}
 
 
 def test_disabled_chains_env_override(monkeypatch):
@@ -592,9 +664,12 @@ def test_real_compound_buy_mirrors_into_position_state_for_autosell(monkeypatch,
     # mcap/liq stays under 1.4 (the real MC_MAX_MCAP_LIQ_RATIO quality gate added 11 Nov
     # 2026 -- confirmed live against multichain_sniper.py directly; a lower liq here would
     # be correctly refused by that gate, not a sign of this fix breaking).
+    # created_ago=120 (2min): outside the new 25 Dec 2026 MC_RHC_AGE_WINDOW 5-15min reject
+    # band (the default created_ago=300/5min would otherwise land exactly on that band's
+    # edge) -- age is not what this test is checking.
     sc = m.Scanner()
     d = sc.evaluate(_pool(addr="0xrhcompound", chain="robinhood_chain", mcap=35_000.0,
-                           liq=30_000.0, now=10_000.0), 10_000.0)
+                           liq=30_000.0, now=10_000.0, created_ago=120), 10_000.0)
     assert d, "pool did not qualify -- test setup issue, not the fix under test"
     t2 = 10_000.0
 
@@ -628,9 +703,10 @@ def test_real_eligible_entry_never_opens_a_paper_position_even_on_refusal(monkey
     # Real wallet balance too small to size any real stake -- the real refusal path.
     monkeypatch.setattr(swap, "get_real_wallet_usd", lambda chain: 1.50)
 
+    # created_ago=120 (2min): outside the new 25 Dec 2026 MC_RHC_AGE_WINDOW 5-15min reject band.
     sc = m.Scanner()
     d = sc.evaluate(_pool(addr="0xrhcrefuse", chain="robinhood_chain", mcap=35_000.0,
-                          liq=30_000.0, now=10_000.0), 10_000.0)
+                          liq=30_000.0, now=10_000.0, created_ago=120), 10_000.0)
     assert d, "pool did not qualify -- test setup issue, not the fix under test"
 
     result = m.act(d, now=10_000.0)
