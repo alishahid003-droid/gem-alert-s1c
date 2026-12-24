@@ -455,7 +455,15 @@ class EarlyTracker:
                 "age_s": round(age, 1), "mcap_sol": round(r.mcap_sol, 2), "entry_mcap_sol": round(r.mcap_sol, 2),
                 "buyers": len(r.buyers), "buys": r.buys, "sells": r.sells, "confirmations": conf,
                 "smart": sorted(r.smart)[:3], "launches": self.launches_fn(r.creator), "fb": r.free_buys, "fs": r.free_sells, "fv": round(r.free_vol), "uses_free": any(c.endswith("_free") for c in conf), "potential": "100x+" if "core2" in lanes else "10x-50x" if "core1" in lanes
-                else "2x-10x" if "compound" in lanes else "copy"}
+                else "2x-10x" if "compound" in lanes else "copy",
+                # 25 Dec 2026 (Ali, explicit request): surface r.free_liq (pool liquidity$ at
+                # entry, already tracked since 26 Oct for the EARLY_FREE_MIN_LIQ_USD gate above,
+                # line 293) in the decision dict itself. Previously this value existed on the
+                # record but was never returned here, so act()/open_paper() downstream had no way
+                # to log it -- meaning no later analysis could ever test whether liquidity at
+                # entry predicts a win on solana. "fv" (free_vol) was already being returned;
+                # "liq_usd" fills the matching, previously-missing gap for liquidity.
+                "liq_usd": r.free_liq}
 
     # ------------------------------------------------------------------ upkeep
     def sweep(self, now: Optional[float] = None) -> List[str]:

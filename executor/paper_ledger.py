@@ -237,7 +237,8 @@ def _open_paper_unlocked(chain: str, token: str, source: str, signal: str, usd: 
                liquidity_usd: Optional[float] = None, tags: Optional[dict] = None,
                now: Optional[float] = None, strategy: str = "stage",
                guard: Optional[str] = None, exit_profile: Optional[str] = None,
-               module: Optional[str] = None, live: bool = False) -> Optional[dict]:
+               module: Optional[str] = None, live: bool = False,
+               volume_usd: Optional[float] = None) -> Optional[dict]:
     """Opens one paper position; no-op if the same (chain, token, source) is
     already open, the chain has no buy path, or the price is unknown."""
     if chain not in PAPER_CHAINS or not token or not entry_mcap or entry_mcap <= 0 or not usd:
@@ -340,10 +341,19 @@ def _open_paper_unlocked(chain: str, token: str, source: str, signal: str, usd: 
     # here can never break a real position open -- the position above is already fully
     # committed to the book before this runs.
     try:
+        # 25 Dec 2026 (Ali, explicit request): pass liquidity_usd/volume_usd through to the
+        # reasoning log too. liquidity_usd was already accepted here and stored on pos[] since
+        # 27 Oct 2026 (see the comment above) but was never forwarded into this specific log
+        # call -- it's in scope, so this is a zero-risk one-line addition, not a new fetch.
+        # volume_usd is new: solana's own entry code (worker_early_watch.py) already computes a
+        # live 5-min volume figure at the decision point but had nowhere to hand it off to; this
+        # parameter is optional/default-None so base/robinhood_chain callers that never pass it
+        # are completely unaffected.
         reasoning_log.log_open(pos["id"], chain, token, module, (tags or {}).get("name"),
                                pos["usd"], pos["entry_mcap"], signal, (tags or {}).get("confirmations"),
                                f"opened via {module} on signal={signal!r}, band={band!r}, "
-                               f"confirmations={(tags or {}).get('confirmations')}", now=now)
+                               f"confirmations={(tags or {}).get('confirmations')}", now=now,
+                               liquidity_usd=liquidity_usd, volume_usd=volume_usd)
     except Exception:  # noqa: BLE001
         pass
     return pos

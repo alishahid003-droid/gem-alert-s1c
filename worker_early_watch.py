@@ -307,9 +307,14 @@ def act(decision: dict, send=None, now=None) -> dict:
         except Exception as e:  # noqa: BLE001
             refused.append(f"{lane}: live error {type(e).__name__}")
         _ledger_module = _SOLANA_LANE_MAP.get(_rmap[_orig_lane]["book"], _rmap[_orig_lane]["book"]) if fast else lane
+        # 25 Dec 2026 (Ali, explicit request): pass liquidity_usd/volume_usd through so they reach
+        # logs/trade_reasons.jsonl via reasoning_log.log_open() -- both values already exist on
+        # `decision` (liq_usd added in layers/layer17_early_entry.py's evaluate() just now; fv
+        # already existed there, just wasn't threaded this far) but were never forwarded past this
+        # point. Logging-only: open_paper()'s own entry/exit/sizing logic is unaffected either way.
         pos = paper_ledger.open_paper(
             "solana", mint, f"early_{lane}", f"early_{lane}", stake, mcap_usd, strategy=strategy, exit_profile=profile,
-            live=is_live,
+            live=is_live, liquidity_usd=decision.get("liq_usd"), volume_usd=decision.get("fv"),
             tags={"origin": "early", "age_s": decision["age_s"], "confirmations": decision["confirmations"],
                   "mcap_sol": decision["entry_mcap_sol"], **({"fast": "1"} if fast else {})}, module=_ledger_module)
         if pos and is_live:

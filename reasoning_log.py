@@ -78,9 +78,19 @@ def log_eval(chain: str, addr: str, symbol: Optional[str], decision: str, reason
 
 def log_open(pos_id: str, chain: str, token: str, module: Optional[str], symbol: Optional[str],
              usd: float, entry_mcap: float, signal: Optional[str], confirmations: Optional[list],
-             reason: str, now: Optional[float] = None) -> None:
+             reason: str, now: Optional[float] = None,
+             liquidity_usd: Optional[float] = None, volume_usd: Optional[float] = None) -> None:
     """One row the instant a position opens (paper or real-mirrored). pos_id must be the same id
-    the matching log_close() call uses, so open/close can be joined afterwards."""
+    the matching log_close() call uses, so open/close can be joined afterwards.
+
+    25 Dec 2026 (Ali, explicit request): added liquidity_usd and volume_usd, both optional and
+    defaulting to None. Root cause this fixes: solana's entry code (worker_early_watch.py) fetches
+    live liquidity_usd and 5-min volume at the exact moment it decides to open a position, but
+    neither value was ever passed into this log -- so no later analysis could ever test whether
+    liquidity or volume at entry predicts a win, which is exactly the kind of pattern-search Ali
+    asked for on solana. Optional/default-None so every existing caller (base, robinhood_chain via
+    executor/paper_ledger.py, and any other caller that doesn't have this data) keeps working with
+    zero behavior change -- this is a logging-only addition, no entry/exit decision is touched."""
     if _guarded():
         return
     try:
@@ -97,6 +107,8 @@ def log_open(pos_id: str, chain: str, token: str, module: Optional[str], symbol:
             "signal": signal,
             "confirmations": confirmations or [],
             "reason": reason,
+            "liquidity_usd": liquidity_usd,
+            "volume_usd": volume_usd,
         })
     except Exception:  # noqa: BLE001
         pass
